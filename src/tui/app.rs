@@ -304,8 +304,9 @@ impl App {
             _ if self.session.is_some() => {
                 out.push(("RESULT: NOT VERIFIED".to_owned(), false));
                 out.push((
-                    "No verification was completed after the last change in this session. Run \
-                     `bootwarden verify` before you boot the internal disk."
+                    "No verification result of this session still holds (nothing was verified, \
+                     or a baseline changed afterwards). Run `bootwarden verify` before you boot \
+                     the internal disk."
                         .to_owned(),
                     false,
                 ));
@@ -657,6 +658,7 @@ impl App {
                     .map(|r| format!("{} {}", r.candidate.kind.name(), r.device_desc))
                     .collect();
                 self.start_items("Measuring new targets", Vec::new(), items);
+                self.set_status(Level::Warn, "Measuring the selected targets...");
                 Some(Job::PrepareEnroll(picked))
             }
             _ => None,
@@ -868,6 +870,10 @@ impl App {
         let was_creating = matches!(self.mode, Mode::Unlock { creating: true, .. });
         self.session = Some(session);
         self.mode = Mode::Dashboard;
+        if self.quit {
+            // Ctrl-C while the key was derived: do not start verifying.
+            return None;
+        }
         if was_creating {
             self.set_status(Level::Warn, "NEW store created. Press e to enroll targets.");
             return None;
@@ -908,6 +914,16 @@ impl App {
                     ),
                 );
             }
+        }
+        // Put the first target that needs attention under the cursor, so
+        // that it is on screen however small the terminal.
+        if let Some(i) = report
+            .targets
+            .iter()
+            .find(|t| !matches!(t.verdict, crate::verify::Verdict::Match))
+            .and_then(|t| self.targets().iter().position(|x| x.id == t.target_id))
+        {
+            self.selected = i;
         }
         for t in report.targets {
             self.reports.insert(t.target_id, t);

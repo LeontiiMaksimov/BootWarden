@@ -1005,3 +1005,87 @@ fn closing_never_leaves_a_stale_verdict_on_the_terminal() {
     assert!(text(&r)[1].contains("bootwarden verify"));
     assert_eq!(r.app.exit_code(), 3);
 }
+
+#[test]
+fn continuation_lines_line_up_with_what_they_continue() {
+    let wrap = |s: &str| ui::wrap_for_tests(s, 40);
+    // Prose: flush left.
+    let w = wrap("This is right for a first setup. If you have used BootWarden before, stop.");
+    assert!(
+        w[1].starts_with("BootWarden") || !w[1].starts_with(' '),
+        "{w:?}"
+    );
+    // "label   value": aligned with the value.
+    let w = wrap("Identified by:     PARTUUID=0123456789abcdef UUID=0123456789abcdef");
+    assert!(w[1].starts_with(&" ".repeat(19)), "{w:?}");
+    assert!(!w[1].starts_with(&" ".repeat(20)), "{w:?}");
+    // A word too long for any line (a digest) starts where it stands.
+    let w = wrap(&format!("Baseline digest:   {}", "ab".repeat(32)));
+    assert!(w[0].starts_with("Baseline digest:   abab"), "{w:?}");
+    assert!(w.iter().all(|l| l.chars().count() <= 40), "{w:?}");
+    // An indented line: a little further in than itself.
+    let w = wrap("    identified by: PARTUUID=0123456789abcdef UUID=0123456789abcdef");
+    assert!(
+        w[1].starts_with("      ") && !w[1].starts_with("       "),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn after_verifying_the_first_problem_is_selected_and_on_screen() {
+    let mut r = Rig::unlocked("tui-select-problem");
+    r.enroll_recommended();
+    r.app.selected = 0;
+    fs::write(r.m.boot.join("vmlinuz"), b"changed").unwrap();
+    r.press(ch('v'));
+    let boot = r
+        .app
+        .targets()
+        .iter()
+        .position(|t| t.name == "boot")
+        .unwrap();
+    assert_eq!(r.app.selected, boot);
+    let screen = r.screen(80, 24);
+    assert!(screen.contains("> boot"), "{screen}");
+}
+
+#[test]
+fn quitting_while_unlocking_does_not_start_a_verification() {
+    let mut r = Rig::unlocked("tui-quit-unlock");
+    r.enroll_recommended();
+    // The same store unlocked again, normally: it is verified at once.
+    let session = r.app.session.take().unwrap();
+    let job = r.app.on_msg(WorkerMsg::Unlocked(Ok(session)));
+    assert!(matches!(job, Some(Job::Verify { .. })));
+    // Ctrl-C was pressed while the key was being derived: no verification.
+    r.app.running = None;
+    let session = r.app.session.take().unwrap();
+    r.app.request_quit();
+    assert!(r.app.quit);
+    let job = r.app.on_msg(WorkerMsg::Unlocked(Ok(session)));
+    assert!(job.is_none(), "no verification after Ctrl-C");
+}
+
+#[test]
+fn small_screens_name_the_right_way_out_and_show_problems_first() {
+    // At the password prompt q is part of the password: Esc leaves.
+    let r = Rig::new("tui-tiny-unlock");
+    let screen = r.screen(25, 6);
+    assert!(screen.contains("Esc: quit"), "{screen}");
+    assert!(!screen.contains("q: quit"), "{screen}");
+    assert!(r.screen(50, 16).contains("Esc: quit"));
+
+    let mut r = Rig::unlocked("tui-compact-order");
+    r.enroll_recommended();
+    fs::write(r.m.boot.join("vmlinuz"), b"changed").unwrap();
+    r.press(ch('v'));
+    let screen = r.screen(50, 16);
+    let first_target = screen
+        .lines()
+        .find(|l| l.starts_with("MATCH") || l.starts_with("MISMATCH"))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(first_target.starts_with("MISMATCH"), "{screen}");
+    let tiny = r.screen(25, 6);
+    assert!(tiny.contains("q: quit"), "{tiny}");
+}

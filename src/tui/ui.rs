@@ -121,8 +121,17 @@ pub(crate) fn wrap_text(text: &str, width: usize, indent: &str) -> Vec<String> {
             continue;
         }
         if !current.trim().is_empty() {
-            out.push(std::mem::take(&mut current));
-            current.push_str(indent);
+            if w(word) <= width - w(indent) {
+                out.push(std::mem::take(&mut current));
+                current.push_str(indent);
+            } else if w(&current) + 2 < width {
+                // A word that must be broken anyway (a digest) starts on
+                // this line rather than leaving most of it empty.
+                current.push(' ');
+            } else {
+                out.push(std::mem::take(&mut current));
+                current.push_str(indent);
+            }
         }
         for ch in word.chars() {
             if w(&current) + w(ch.encode_utf8(&mut buf)) > width {
@@ -138,6 +147,38 @@ pub(crate) fn wrap_text(text: &str, width: usize, indent: &str) -> Vec<String> {
     out
 }
 
+/// The indentation for the continuation lines of `text`: aligned with the
+/// value of a "label   value" line (two or more spaces after a label near
+/// the start), else two more than the line's own indentation, else none
+/// for plain prose.
+fn hanging_indent(text: &str) -> String {
+    let lead = text.len() - text.trim_start_matches(' ').len();
+    let body = &text[lead..];
+    if let Some(gap) = body.find("  ")
+        && gap > 0
+        && lead + gap < 24
+    {
+        let value = body[gap..].len() - body[gap..].trim_start_matches(' ').len();
+        if lead + gap + value < 30 {
+            return " ".repeat(lead + gap + value);
+        }
+    }
+    if lead > 0 {
+        " ".repeat(lead + 2)
+    } else {
+        String::new()
+    }
+}
+
+/// [`wrap_lines`] on plain text, for tests.
+#[cfg(test)]
+pub(crate) fn wrap_for_tests(text: &str, width: usize) -> Vec<String> {
+    wrap_lines(vec![Line::from(text.to_owned())], width)
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect()
+}
+
 /// Wrap styled lines to `width`, keeping each line's style.
 fn wrap_lines(lines: Vec<Line>, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::with_capacity(lines.len());
@@ -149,7 +190,7 @@ fn wrap_lines(lines: Vec<Line>, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         out.extend(
-            wrap_text(&text, width, "    ")
+            wrap_text(&text, width, &hanging_indent(&text))
                 .into_iter()
                 .map(|l| Line::styled(l, style)),
         );
@@ -181,10 +222,20 @@ fn draw_tiny(f: &mut Frame, app: &App, area: Rect) {
         .into_iter()
         .map(|l| Line::styled(l, Style::default().add_modifier(Modifier::BOLD)))
         .collect();
+    // In these screens q is typed, not a command.
+    let leave = match app.mode {
+        Mode::Unlock { .. } => "Esc: quit",
+        Mode::Confirm { .. } => "Esc: cancel",
+        _ => "q: quit",
+    };
     lines.extend(
-        wrap_text("Terminal too small. Enlarge it. q: quit", width, "")
-            .into_iter()
-            .map(Line::from),
+        wrap_text(
+            &format!("Terminal too small. Enlarge it. {leave}"),
+            width,
+            "",
+        )
+        .into_iter()
+        .map(Line::from),
     );
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -276,7 +327,11 @@ fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
     lines.resize(room, Line::default());
     lines.push(Line::default());
     lines.push(Line::styled(
-        "Enter: continue   Backspace: delete   Ctrl-U: clear   Esc: quit",
+        if inner.width >= 66 {
+            "Enter: continue   Backspace: delete   Ctrl-U: clear   Esc: quit"
+        } else {
+            "Enter: continue   Esc: quit"
+        },
         keys_style(),
     ));
     f.render_widget(Paragraph::new(lines), inner);
@@ -554,7 +609,16 @@ fn draw_compact_dashboard(f: &mut Frame, app: &App, area: Rect) {
         .map(|(i, l)| if i == 0 { l.style(style) } else { l })
         .collect();
     lines.push(Line::default());
-    for t in app.targets() {
+    // Targets that need attention first: on a small screen the list is
+    // the first thing to be cut off.
+    let mut targets: Vec<&Target> = app.targets().iter().collect();
+    targets.sort_by_key(|t| {
+        !matches!(
+            app.reports.get(&t.id).map(|r| &r.verdict),
+            Some(Verdict::Mismatch(_) | Verdict::Error { .. })
+        )
+    });
+    for t in targets {
         let (status, s) = target_status(app, t);
         lines.push(Line::from(vec![
             Span::styled(format!("{status:<11}"), s),
@@ -713,13 +777,30 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let width = usize::from(area.width);
-    let status: Vec<Line> = if rows.is_empty() {
-        vec![Line::from("No devices found that could be enrolled.")]
-    } else {
-        wrap_text(&sanitize(&app.status), width, "")
+    let status: Vec<Line> = match rows.get(*selected) {
+        None => vec![Line::from("No devices found that could be enrolled.")],
+        Some(row) => {
+            // The table has room for the device path only; the selected
+            // row is described in full here.
+            let mut v: Vec<Line> = wrap_text(
+                &format!(
+                    "> {}: {}",
+                    sanitize(&row.device_desc),
+                    sanitize(&row.candidate.reason)
+                ),
+                width,
+                "  ",
+            )
             .into_iter()
-            .map(Line::from)
-            .collect()
+            .map(|l| Line::styled(l, Style::default().add_modifier(Modifier::BOLD)))
+            .collect();
+            v.extend(
+                wrap_text(&sanitize(&app.status), width, "")
+                    .into_iter()
+                    .map(Line::from),
+            );
+            v
+        }
     };
     let status_height = (status.len() as u16).clamp(1, area.height.saturating_sub(8).clamp(1, 8));
     let [body, status_area, keys_area] = Layout::vertical([
@@ -749,18 +830,24 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
                     ""
                 }),
                 Cell::from(r.candidate.kind.name()),
-                Cell::from(sanitize(&r.device_desc)),
+                Cell::from(sanitize(device_path(&r.device_desc))),
                 Cell::from(sanitize(&r.candidate.reason)),
             ])
         })
         .collect();
+    let path_width = rows
+        .iter()
+        .map(|r| device_path(&r.device_desc).chars().count() as u16)
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 24);
     let table = Table::new(
         table_rows,
         [
             Constraint::Length(8),
             Constraint::Length(1),
             Constraint::Length(11),
-            Constraint::Percentage(35),
+            Constraint::Length(path_width),
             Constraint::Min(10),
         ],
     )
@@ -782,6 +869,12 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
             .style(keys_style()),
         keys_area,
     );
+}
+
+/// The device path at the start of a [`crate::device::BlockDevice::describe`]
+/// text.
+fn device_path(desc: &str) -> &str {
+    desc.split(" (").next().unwrap_or(desc)
 }
 
 /// A full-screen confirmation: what will change (scrollable), then the
