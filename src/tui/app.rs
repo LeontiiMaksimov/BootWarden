@@ -599,56 +599,51 @@ impl App {
     }
 
     fn apply_confirmed(&mut self, kind: ConfirmKind) {
+        match kind {
+            ConfirmKind::Remove { name } => {
+                let done = format!("Removed '{name}'. It is no longer checked.");
+                self.change_target(&name, done, |data, now| data.remove(&name, now));
+                self.clamp_selection();
+            }
+            ConfirmKind::Accept { candidate } => {
+                let AcceptCandidate {
+                    target,
+                    measurement,
+                    ..
+                } = *candidate;
+                let done = format!("New baseline stored for '{target}'. Press v to verify again.");
+                self.change_target(&target, done, |data, now| {
+                    data.accept_baseline(&target, measurement, now)
+                });
+            }
+        }
+    }
+
+    /// Apply a confirmed change to the target `name` and save it. The
+    /// target's result from this session no longer applies. If saving fails
+    /// the change is undone (see [`Self::save_or_revert`]).
+    fn change_target(
+        &mut self,
+        name: &str,
+        done: String,
+        change: impl FnOnce(&mut StoreData, u64) -> Result<()>,
+    ) {
         let now = (self.now)();
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        match kind {
-            ConfirmKind::Remove { name } => {
-                let before = session.data.clone();
-                let id = session.data.find(&name).map(|t| t.id);
-                match session.data.remove(&name, now) {
-                    Ok(()) => {
-                        if let Some(id) = id {
-                            self.reports.remove(&id);
-                        }
-                        self.headline = None;
-                        if self.save_or_revert(before) {
-                            self.set_status(
-                                Level::Warn,
-                                format!("Removed '{name}'. It is no longer checked."),
-                            );
-                        }
-                    }
-                    Err(e) => self.set_status(Level::Bad, e.to_string()),
-                }
-                self.clamp_selection();
-            }
-            ConfirmKind::Accept { candidate } => {
-                let name = candidate.target.clone();
-                let before = session.data.clone();
-                let id = session.data.find(&name).map(|t| t.id);
-                match session
-                    .data
-                    .accept_baseline(&name, candidate.measurement, now)
-                {
-                    Ok(()) => {
-                        if let Some(id) = id {
-                            self.reports.remove(&id);
-                        }
-                        self.headline = None;
-                        if self.save_or_revert(before) {
-                            self.set_status(
-                                Level::Warn,
-                                format!(
-                                    "New baseline stored for '{name}'. Press v to verify again."
-                                ),
-                            );
-                        }
-                    }
-                    Err(e) => self.set_status(Level::Bad, e.to_string()),
-                }
-            }
+        let before = session.data.clone();
+        let id = session.data.find(name).map(|t| t.id);
+        if let Err(e) = change(&mut session.data, now) {
+            self.set_status(Level::Bad, e.to_string());
+            return;
+        }
+        if let Some(id) = id {
+            self.reports.remove(&id);
+        }
+        self.headline = None;
+        if self.save_or_revert(before) {
+            self.set_status(Level::Warn, done);
         }
     }
 
@@ -681,175 +676,181 @@ impl App {
     /// Handle a message from background work.
     pub fn on_msg(&mut self, msg: WorkerMsg) -> Option<Job> {
         match msg {
-            WorkerMsg::Unlocked(result) => {
-                self.job_finished();
-                match result {
-                    Ok(session) => {
-                        let was_creating = matches!(self.mode, Mode::Unlock { creating: true, .. });
-                        self.session = Some(session);
-                        self.mode = Mode::Dashboard;
-                        if was_creating {
-                            self.set_status(
-                                Level::Warn,
-                                "NEW store created. Press e to enroll targets.",
-                            );
-                            return None;
-                        }
-                        if self.targets().is_empty() {
-                            self.set_status(Level::Warn, "No targets enrolled. Press e to enroll.");
-                            return None;
-                        }
-                        return self.start_verify();
-                    }
-                    Err(e) => {
-                        if let Mode::Unlock {
-                            error,
-                            input,
-                            first,
-                            stage,
-                            ..
-                        } = &mut self.mode
-                        {
-                            *error = Some(e.to_string());
-                            input.clear();
-                            *first = None;
-                            *stage = PwStage::Enter;
-                        }
-                    }
-                }
-                None
-            }
-            WorkerMsg::TargetStarted(idx) => {
-                if let Some(r) = self.running.as_mut() {
-                    r.current = Some((idx, 0, 0));
-                }
-                None
-            }
-            WorkerMsg::Progress(idx, done, total) => {
-                if let Some(r) = self.running.as_mut() {
-                    r.current = Some((idx, done, total));
-                }
-                None
-            }
+            WorkerMsg::TargetStarted(idx) => self.set_current(idx, 0, 0),
+            WorkerMsg::Progress(idx, done, total) => self.set_current(idx, done, total),
             WorkerMsg::TargetFinished(report) => {
                 self.reports.insert(report.target_id, report);
-                None
+            }
+            WorkerMsg::Unlocked(result) => {
+                self.job_finished();
+                return self.unlocked(result);
             }
             WorkerMsg::VerifyDone(report) => {
                 self.job_finished();
-                let headline = report.headline();
-                let mut status = (
-                    headline.level,
-                    format!("Verification finished: {}", headline.title),
-                );
-                if report.interrupted {
-                    status = (
-                        Level::Bad,
-                        "Verification interrupted. NOT VERIFIED.".to_owned(),
-                    );
-                } else if let Some(session) = self.session.as_mut() {
-                    let now = (self.now)();
-                    let before = session.data.clone();
-                    session
-                        .data
-                        .record_verification(&report.records(), report.overall, now);
-                    self.record_failed = false;
-                    if let Err(e) = session.save() {
-                        session.data = before;
-                        self.record_failed = true;
-                        status = (
-                            Level::Bad,
-                            format!(
-                                "{} - BUT THE RUN COULD NOT BE RECORDED IN THE STORE: {e}",
-                                headline.title
-                            ),
-                        );
-                    }
-                }
-                for t in report.targets {
-                    self.reports.insert(t.target_id, t);
-                }
-                self.headline = Some(headline);
-                self.set_status(status.0, status.1);
-                None
+                self.verify_done(report);
             }
             WorkerMsg::Candidates(result) => {
                 self.job_finished();
-                match result {
-                    Ok((devices, cands)) => {
-                        let rows: Vec<EnrollRow> = cands
-                            .into_iter()
-                            .map(|candidate| {
-                                let dev = candidate.device(&devices);
-                                let already_enrolled = self.targets().iter().any(|t| {
-                                    t.kind == candidate.kind
-                                        && dev.is_none_or(|d| {
-                                            t.locator
-                                                .resolve(&devices)
-                                                .is_ok_and(|x| x.kname == d.kname)
-                                        })
-                                });
-                                EnrollRow {
-                                    device_desc: dev.map_or_else(
-                                        || "this machine".to_owned(),
-                                        BlockDevice::describe,
-                                    ),
-                                    already_enrolled,
-                                    candidate,
-                                }
-                            })
-                            .collect();
-                        let checked = vec![false; rows.len()];
-                        self.mode = Mode::Enroll {
-                            rows,
-                            checked,
-                            selected: 0,
-                        };
-                        self.set_status(
-                            Level::Good,
-                            "Space selects, r selects everything recommended, Enter enrolls, Esc goes back.",
-                        );
-                    }
-                    Err(e) => self.set_status(Level::Bad, format!("Cannot list devices: {e}")),
-                }
-                None
+                self.show_candidates(result);
             }
             WorkerMsg::EnrollPrepared(results) => {
                 self.job_finished();
                 self.finish_enroll(results);
-                None
             }
             WorkerMsg::AcceptPrepared(result) => {
                 self.job_finished();
-                match result {
-                    Ok(candidate) => {
-                        if candidate.diff.is_none() {
-                            self.set_status(
-                                Level::Good,
-                                format!(
-                                    "'{}' equals its baseline. Nothing to accept.",
-                                    candidate.target
-                                ),
-                            );
-                        } else {
-                            self.mode = Mode::Confirm {
-                                kind: ConfirmKind::Accept {
-                                    candidate: Box::new(candidate),
-                                },
-                                input: String::new(),
-                            };
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {
-                        self.set_status(Level::Warn, "Cancelled. Nothing was changed.");
-                    }
-                    Err(e) => self.set_status(
-                        Level::Bad,
-                        format!("Cannot measure for a new baseline: {e}"),
-                    ),
-                }
-                None
+                self.review_accept(result);
             }
+        }
+        None
+    }
+
+    fn set_current(&mut self, idx: usize, done: u64, total: u64) {
+        if let Some(r) = self.running.as_mut() {
+            r.current = Some((idx, done, total));
+        }
+    }
+
+    /// A store was opened or created. Verifies right away if there is
+    /// something to verify.
+    fn unlocked(&mut self, result: Result<Session>) -> Option<Job> {
+        let session = match result {
+            Ok(session) => session,
+            Err(e) => {
+                if let Mode::Unlock {
+                    error,
+                    input,
+                    first,
+                    stage,
+                    ..
+                } = &mut self.mode
+                {
+                    *error = Some(e.to_string());
+                    input.clear();
+                    *first = None;
+                    *stage = PwStage::Enter;
+                }
+                return None;
+            }
+        };
+        let was_creating = matches!(self.mode, Mode::Unlock { creating: true, .. });
+        self.session = Some(session);
+        self.mode = Mode::Dashboard;
+        if was_creating {
+            self.set_status(Level::Warn, "NEW store created. Press e to enroll targets.");
+            return None;
+        }
+        if self.targets().is_empty() {
+            self.set_status(Level::Warn, "No targets enrolled. Press e to enroll.");
+            return None;
+        }
+        self.start_verify()
+    }
+
+    /// Show a finished verification and record it in the store.
+    fn verify_done(&mut self, report: Report) {
+        let headline = report.headline();
+        let mut status = (
+            headline.level,
+            format!("Verification finished: {}", headline.title),
+        );
+        if report.interrupted {
+            status = (
+                Level::Bad,
+                "Verification interrupted. NOT VERIFIED.".to_owned(),
+            );
+        } else if let Some(session) = self.session.as_mut() {
+            let now = (self.now)();
+            let before = session.data.clone();
+            session
+                .data
+                .record_verification(&report.records(), report.overall, now);
+            self.record_failed = false;
+            if let Err(e) = session.save() {
+                session.data = before;
+                self.record_failed = true;
+                status = (
+                    Level::Bad,
+                    format!(
+                        "{} - BUT THE RUN COULD NOT BE RECORDED IN THE STORE: {e}",
+                        headline.title
+                    ),
+                );
+            }
+        }
+        for t in report.targets {
+            self.reports.insert(t.target_id, t);
+        }
+        self.headline = Some(headline);
+        self.set_status(status.0, status.1);
+    }
+
+    /// Open the enrollment screen with what could be enrolled.
+    fn show_candidates(&mut self, result: Result<(Vec<BlockDevice>, Vec<Candidate>)>) {
+        let (devices, candidates) = match result {
+            Ok(found) => found,
+            Err(e) => {
+                self.set_status(Level::Bad, format!("Cannot list devices: {e}"));
+                return;
+            }
+        };
+        let rows: Vec<EnrollRow> = candidates
+            .into_iter()
+            .map(|candidate| {
+                let dev = candidate.device(&devices);
+                let already_enrolled = self.targets().iter().any(|t| {
+                    t.kind == candidate.kind
+                        && dev.is_none_or(|d| {
+                            t.locator
+                                .resolve(&devices)
+                                .is_ok_and(|x| x.kname == d.kname)
+                        })
+                });
+                EnrollRow {
+                    device_desc: dev
+                        .map_or_else(|| "this machine".to_owned(), BlockDevice::describe),
+                    already_enrolled,
+                    candidate,
+                }
+            })
+            .collect();
+        let checked = vec![false; rows.len()];
+        self.mode = Mode::Enroll {
+            rows,
+            checked,
+            selected: 0,
+        };
+        self.set_status(
+            Level::Good,
+            "Space selects, r selects everything recommended, Enter enrolls, Esc goes back.",
+        );
+    }
+
+    /// Ask for confirmation of a measured new baseline, if it differs.
+    fn review_accept(&mut self, result: Result<AcceptCandidate>) {
+        match result {
+            Ok(candidate) if candidate.diff.is_none() => self.set_status(
+                Level::Good,
+                format!(
+                    "'{}' equals its baseline. Nothing to accept.",
+                    candidate.target
+                ),
+            ),
+            Ok(candidate) => {
+                self.mode = Mode::Confirm {
+                    kind: ConfirmKind::Accept {
+                        candidate: Box::new(candidate),
+                    },
+                    input: String::new(),
+                };
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                self.set_status(Level::Warn, "Cancelled. Nothing was changed.");
+            }
+            Err(e) => self.set_status(
+                Level::Bad,
+                format!("Cannot measure for a new baseline: {e}"),
+            ),
         }
     }
 
