@@ -13,7 +13,9 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod diff;
 pub mod error;
+pub mod manifest;
 pub mod util;
 
 #[cfg(test)]
