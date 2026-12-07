@@ -859,24 +859,24 @@ fn print_untrusted(reasons: &[String]) {
 }
 
 /// The overall result: one unmistakable line, what it means, what to do.
-pub(crate) fn print_headline(h: &verify::Headline) {
-    out!("RESULT: {}", h.title);
-    out!("{}", h.text);
+pub(crate) fn headline_lines(h: &verify::Headline) -> Vec<String> {
+    let mut out = vec![format!("RESULT: {}", h.title), h.text.clone()];
     if h.level == verify::Level::Good {
-        for a in &h.advice {
-            out!("{a}");
-        }
+        out.extend(h.advice.iter().cloned());
     } else {
-        out!("What to do now:");
-        for a in &h.advice {
-            out!("  - {a}");
-        }
+        out.push("What to do now:".to_owned());
+        out.extend(h.advice.iter().map(|a| format!("  - {a}")));
         if !h.causes.is_empty() {
-            out!("What legitimately causes such changes:");
-            for c in &h.causes {
-                out!("  - {c}");
-            }
+            out.push("What legitimately causes such changes:".to_owned());
+            out.extend(h.causes.iter().map(|c| format!("  - {c}")));
         }
+    }
+    out
+}
+
+fn print_headline(h: &verify::Headline) {
+    for line in headline_lines(h) {
+        out!("{line}");
     }
 }
 

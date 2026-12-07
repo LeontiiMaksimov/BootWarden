@@ -185,13 +185,11 @@ pub fn run(ctx: &Context) -> Result<i32> {
     result?;
 
     // The screen is gone; leave the verdict of the session in the terminal.
-    if let (Some(h), Some(_)) = (&app.exit_headline, &app.headline) {
-        crate::cli::print_headline(h);
-        if app.record_failed {
-            crate::util::err_line(format_args!(
-                "The result could not be recorded in the store, so this run does not count as a \
-                 MATCH."
-            ));
+    for (line, to_stderr) in app.closing_lines() {
+        if to_stderr {
+            crate::util::err_line(format_args!("{line}"));
+        } else {
+            crate::util::out_line(format_args!("{line}"));
         }
     }
     Ok(app.exit_code())

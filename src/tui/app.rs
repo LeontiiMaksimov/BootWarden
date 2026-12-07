@@ -275,6 +275,43 @@ impl App {
         }
     }
 
+    /// What to leave on the terminal when the interface closes, in the
+    /// words of the command line, with `true` for lines meant for standard
+    /// error. Nothing before a store was opened.
+    pub fn closing_lines(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        match (&self.exit_headline, &self.headline) {
+            (Some(h), Some(_)) => {
+                out.extend(
+                    crate::cli::headline_lines(h)
+                        .into_iter()
+                        .map(|l| (l, false)),
+                );
+                if self.record_failed {
+                    out.push((
+                        "The result could not be recorded in the store, so this run does not \
+                         count as a MATCH."
+                            .to_owned(),
+                        true,
+                    ));
+                }
+            }
+            // Nothing verified, or a baseline changed after the last
+            // verification: say so rather than leave a stale verdict.
+            _ if self.session.is_some() => {
+                out.push(("RESULT: NOT VERIFIED".to_owned(), false));
+                out.push((
+                    "No verification was completed after the last change in this session. Run \
+                     `bootwarden verify` before you boot the internal disk."
+                        .to_owned(),
+                    false,
+                ));
+            }
+            _ => {}
+        }
+        out
+    }
+
     /// Ask the app to stop. A running measurement is cancelled first.
     pub fn request_quit(&mut self) {
         if self.running.is_some() {

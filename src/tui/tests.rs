@@ -927,3 +927,35 @@ fn the_verdict_stays_on_the_terminal_in_command_line_words() {
     assert_eq!(exit.title, "MISMATCH");
     assert!(exit.advice.iter().any(|a| a.contains("bootwarden accept")));
 }
+
+#[test]
+fn closing_never_leaves_a_stale_verdict_on_the_terminal() {
+    let r = Rig::new("tui-closing-locked");
+    assert!(r.app.closing_lines().is_empty(), "nothing before unlocking");
+
+    let mut r = Rig::unlocked("tui-closing");
+    let text =
+        |r: &Rig| -> Vec<String> { r.app.closing_lines().into_iter().map(|(l, _)| l).collect() };
+    assert_eq!(text(&r)[0], "RESULT: NOT VERIFIED");
+    r.enroll_recommended();
+    r.press(ch('v'));
+    assert_eq!(text(&r)[0], "RESULT: MATCH");
+    assert_eq!(r.app.exit_code(), 0);
+    // A baseline changes after the verification: the match no longer holds.
+    fs::write(r.m.boot.join("vmlinuz"), b"kernel v2").unwrap();
+    r.press(ch('v'));
+    assert_eq!(text(&r)[0], "RESULT: MISMATCH");
+    r.app.selected = r
+        .app
+        .targets()
+        .iter()
+        .position(|t| t.name == "boot")
+        .unwrap();
+    r.press(ch('a'));
+    assert!(matches!(r.app.mode, Mode::Confirm { .. }));
+    r.type_str("ACCEPT");
+    r.press(key(KeyCode::Enter));
+    assert_eq!(text(&r)[0], "RESULT: NOT VERIFIED");
+    assert!(text(&r)[1].contains("bootwarden verify"));
+    assert_eq!(r.app.exit_code(), 3);
+}
