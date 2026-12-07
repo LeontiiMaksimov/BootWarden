@@ -96,28 +96,29 @@ adversarial review of version 0.2; the first one was reproduced.
    the ESP (if a firmware's FAT driver uses them), exFAT, and filesystem
    journals that a boot loader replays but the measurement does not. Two
    such gaps are closed: a btrfs default subvolume pointing at a clean
-   snapshot
-   (btrfs is measured from its top level), and a partition table planted
-   in the unused boot sector of a measured filesystem, which GRUB can
-   follow to a copy of `/boot` that Linux never shows (file mode now
+   snapshot (btrfs is measured from its top level), and a partition table
+   planted in the unused boot sector of a measured filesystem, which GRUB
+   can follow to a copy of `/boot` that Linux never shows (file mode
    refuses such a filesystem as an error).
 
-   **What closes it:** raw mode for that partition. Raw mode measures every
-   byte, so there is nothing left for two readers to disagree about. It
-   reports a mismatch whenever the installed system writes to the
-   filesystem, which every read-write mount does. If you can mount `/boot`
-   and the ESP read-only in the installed system (`ro` in `/etc/fstab`,
-   `mount -o remount,rw` only for updates), enroll them in raw mode in
-   addition to file mode (`bootwarden enroll DEVICE --kind raw --name
-   boot-raw`): file mode explains a change, raw mode makes sure there is
-   no other. Measured in a QEMU VM across clean mount/unmount cycles with no
-   file changes: both an ext4 `/boot` and a vfat ESP stayed byte-identical
-   when mounted **read-only**, so the raw remedy works and is quiet. When
-   mounted **read-write** with no file changes, the ext4 `/boot` changed on
-   every mount (mount count and time, journal) while the vfat ESP did not;
-   so a read-write-mounted ext4 needs a new raw baseline every boot, and the
-   remedy is only practical with `ro` in `/etc/fstab`. Check over a few
-   boots that the raw targets stay `MATCH` before you rely on them.
+   **What closes it:** raw targets on the boot filesystems, which measure
+   every byte, so that nothing is left for two readers to disagree about:
+   `bootwarden enroll --recommended --strict DISK` (or, in the interactive
+   interface, `s` on the enrollment screen). The price is that any write
+   to the filesystem is a mismatch, and every read-write mount writes to
+   ext4. Measured in the QEMU VM across clean mount/unmount cycles with no
+   file changes: mounted **read-only**, both an ext4 `/boot` and a vfat ESP
+   stayed byte-identical (and BootWarden's own read-only file-mode mount
+   left them identical too); mounted **read-write**, the ext4 `/boot`
+   changed on every mount (mount count and time, journal) and the vfat ESP
+   did not. So the strict configuration needs the installed system to
+   mount `/boot` and the ESP read-only (`ro` in `/etc/fstab`, remounted
+   read-write only for updates; README, "Harden the installed system").
+   When a raw target differs while the files of the same filesystem match,
+   `verify` says exactly that and still reports `MISMATCH` (exit 1): the
+   matching files rule out a replaced, added or removed file as Linux sees
+   it, not the attack described above. Check over a few boots that the raw
+   targets stay `MATCH` before you rely on them.
 
    **Why BootWarden does not detect the crafted filesystem itself.** A sound
    check that file mode and a boot loader see the same files would have to
@@ -336,6 +337,8 @@ virtual machine with UEFI firmware (OVMF): the whole first-boot flow, a
 reboot, tampering with ESP files, MBR boot code, the partition table, the
 LUKS header and UEFI boot entries, the extra-disk rules, low-memory key
 derivation, raw-mode stability, and the real-GRUB filesystem differential
-([tests/vm](../tests/vm)). It was **not** verified against a real attacker,
-real (non-OVMF) firmware, or real physical hardware, nor was the TUI driven
-on a VM console in these runs. See the limitations in the README.
+([tests/vm](../tests/vm)), and the interactive interface was driven on the
+VM's serial console (`TERM=linux`, 80x24, 80x25 and smaller), including the
+strict configuration. It was **not** verified against a real attacker,
+real (non-OVMF) firmware, real physical hardware or a real Qubes OS
+installation. See the limitations in the README.
