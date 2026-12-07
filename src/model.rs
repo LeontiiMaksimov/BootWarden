@@ -473,21 +473,30 @@ impl StoreData {
 
     /// Find a target by name, or fail with a usage error listing what exists.
     pub fn require(&self, name: &str) -> Result<&Target> {
-        self.find(name).ok_or_else(|| {
-            let known: Vec<&str> = self.targets.iter().map(|t| t.name.as_str()).collect();
-            Error::new(
-                ErrorKind::Usage,
-                format!(
-                    "no target named '{}' (enrolled: {})",
-                    crate::util::sanitize(name),
-                    if known.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        known.join(", ")
-                    }
-                ),
-            )
-        })
+        self.index_of(name).map(|i| &self.targets[i])
+    }
+
+    /// Position of a target in `targets`, or the error [`Self::require`]
+    /// gives.
+    fn index_of(&self, name: &str) -> Result<usize> {
+        self.targets
+            .iter()
+            .position(|t| t.name == name)
+            .ok_or_else(|| {
+                let known: Vec<&str> = self.targets.iter().map(|t| t.name.as_str()).collect();
+                Error::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "no target named '{}' (enrolled: {})",
+                        crate::util::sanitize(name),
+                        if known.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            known.join(", ")
+                        }
+                    ),
+                )
+            })
     }
 
     /// Pick a free name starting from `base`.
@@ -592,13 +601,7 @@ impl StoreData {
 
     /// Remove a target and its baseline.
     pub fn remove(&mut self, name: &str, now: u64) -> Result<()> {
-        let Some(idx) = self.targets.iter().position(|t| t.name == name) else {
-            return Err(self
-                .require(name)
-                .err()
-                .unwrap_or_else(|| Error::new(ErrorKind::Usage, "target not found")));
-        };
-        let t = self.targets.remove(idx);
+        let t = self.targets.remove(self.index_of(name)?);
         self.last_baseline_change_at = Some(now);
         self.log(
             now,
@@ -621,11 +624,7 @@ impl StoreData {
         measurement: Measurement,
         now: u64,
     ) -> Result<()> {
-        let idx = self
-            .targets
-            .iter()
-            .position(|t| t.name == name)
-            .ok_or_else(|| Error::new(ErrorKind::Usage, format!("no target named '{name}'")))?;
+        let idx = self.index_of(name)?;
         if !measurement.fits(self.targets[idx].kind) {
             return Err(Error::new(
                 ErrorKind::Usage,

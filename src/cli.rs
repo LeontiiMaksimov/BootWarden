@@ -948,22 +948,16 @@ fn cmd_show(ctx: &Context, target: &str) -> Result<i32> {
                 r.length
             );
             out!("sha256 {}", hex(&r.sha256));
-            let mut i = 0;
-            while i < r.segments.len() {
-                let first = &r.segments[i];
-                let mut j = i + 1;
-                while j < r.segments.len() && r.segments[j].label == first.label {
-                    j += 1;
-                }
-                let end = r.segments[j - 1].offset + r.segments[j - 1].len;
+            // Segments tile the region; show one line per run of a label.
+            for run in r.segments.chunk_by(|a, b| a.label == b.label) {
+                let (first, last) = (&run[0], &run[run.len() - 1]);
                 out!(
                     "    {:#012x}..{:#012x}  {} ({} segment(s))",
                     r.offset + first.offset,
-                    r.offset + end,
+                    r.offset + last.offset + last.len,
                     first.label.describe(),
-                    j - i
+                    run.len()
                 );
-                i = j;
             }
         }
     }

@@ -301,18 +301,12 @@ impl RawDiff {
             ));
         }
         // Merge adjacent changed segments with the same label into ranges.
-        let mut i = 0;
-        while i < self.segments.len() {
-            let first = &self.segments[i];
-            let mut end = first.abs_offset + first.len;
-            let mut j = i + 1;
-            while j < self.segments.len()
-                && self.segments[j].label == first.label
-                && self.segments[j].abs_offset == end
-            {
-                end += self.segments[j].len;
-                j += 1;
-            }
+        let runs = self
+            .segments
+            .chunk_by(|a, b| a.label == b.label && a.abs_offset + a.len == b.abs_offset);
+        for run in runs {
+            let (first, last) = (&run[0], &run[run.len() - 1]);
+            let end = last.abs_offset + last.len;
             out.push(format!(
                 "changed   {}: bytes {:#x}..{:#x} ({} bytes)",
                 first.label.describe(),
@@ -320,7 +314,6 @@ impl RawDiff {
                 end,
                 end - first.abs_offset
             ));
-            i = j;
         }
         out
     }
