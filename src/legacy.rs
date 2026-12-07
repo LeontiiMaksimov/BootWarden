@@ -45,6 +45,27 @@ pub fn legacy_notice(found: &[PathBuf]) -> Option<String> {
     ))
 }
 
+fn legacy_dirs(store_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    if let Some(p) = store_path.parent()
+        && !p.as_os_str().is_empty()
+    {
+        dirs.push(p.to_path_buf());
+    }
+    dirs
+}
+
+/// The legacy-file notice for a store at `store_path`: legacy files are
+/// looked for in the current directory and next to the store.
+pub fn notice_for_store(store_path: &Path) -> Option<String> {
+    let dirs = legacy_dirs(store_path);
+    let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    legacy_notice(&find_legacy_files(&refs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

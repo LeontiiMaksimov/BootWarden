@@ -109,11 +109,11 @@ pub fn run(ctx: &Context) -> Result<i32> {
     }
     let state = store::probe(&ctx.store_path)?;
     let mut notices = Vec::new();
-    if let Some(n) = crate::cli::legacy_notice_for(&ctx.store_path) {
+    if let Some(n) = crate::legacy::notice_for_store(&ctx.store_path) {
         notices.push(n);
     }
     if matches!(state, store::StoreState::Missing { .. })
-        && let Some(w) = crate::cli::store_location_warning(ctx.sys.as_ref(), &ctx.store_path)
+        && let Some(w) = crate::ops::store_location_warning(ctx.sys.as_ref(), &ctx.store_path)
     {
         notices.push(w);
     }

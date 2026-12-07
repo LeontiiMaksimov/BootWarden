@@ -295,64 +295,6 @@ impl Context {
     }
 }
 
-fn legacy_dirs(store_path: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd);
-    }
-    if let Some(p) = store_path.parent()
-        && !p.as_os_str().is_empty()
-    {
-        dirs.push(p.to_path_buf());
-    }
-    dirs
-}
-
-/// The legacy-file notice for this store location, if any.
-pub fn legacy_notice_for(store_path: &Path) -> Option<String> {
-    let dirs = legacy_dirs(store_path);
-    let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    crate::legacy::legacy_notice(&crate::legacy::find_legacy_files(&refs))
-}
-
-/// A warning if the store would live on a filesystem that does not survive
-/// a reboot.
-pub fn store_location_warning(sys: &dyn System, store_path: &Path) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt;
-    let dir = store_path.parent().filter(|p| !p.as_os_str().is_empty())?;
-    let mut probe = dir.to_path_buf();
-    while !probe.exists() {
-        probe = probe.parent()?.to_path_buf();
-    }
-    let canon = std::fs::canonicalize(&probe).ok()?;
-    let mounts = sys.mounts().ok()?;
-    let canon_bytes = canon.as_os_str().as_bytes();
-    let best = mounts
-        .iter()
-        .filter(|m| {
-            let mp = m.mount_point.as_slice();
-            canon_bytes == mp
-                || mp == b"/"
-                || (canon_bytes.starts_with(mp) && canon_bytes.get(mp.len()) == Some(&b'/'))
-        })
-        .max_by_key(|m| m.mount_point.len())?;
-    match best.fstype.as_str() {
-        "tmpfs" | "ramfs" | "rootfs" | "devtmpfs" => Some(format!(
-            "WARNING: {} is on an in-memory filesystem ({}). The store will be LOST at power-off. \
-             Put it on the USB stick's persistent storage with --store.",
-            dir.display(),
-            best.fstype
-        )),
-        "overlay" | "overlayfs" | "aufs" | "squashfs" => Some(format!(
-            "WARNING: {} is on a {} filesystem, typical for live systems without persistence. \
-             Check that this location survives a reboot, or choose another with --store.",
-            dir.display(),
-            best.fstype
-        )),
-        _ => None,
-    }
-}
-
 fn print_freshness(session: &Session) {
     out!("Store: {}", session.path().display());
     for line in session.data.freshness_lines() {
@@ -410,10 +352,10 @@ fn cmd_init(ctx: &Context, args: &InitArgs) -> Result<i32> {
         "If you already had a store on this medium, stop now: it is missing, and that needs an \
          explanation before you trust anything."
     );
-    if let Some(w) = store_location_warning(ctx.sys.as_ref(), &ctx.store_path) {
+    if let Some(w) = ops::store_location_warning(ctx.sys.as_ref(), &ctx.store_path) {
         err!("{w}");
     }
-    if let Some(n) = legacy_notice_for(&ctx.store_path) {
+    if let Some(n) = crate::legacy::notice_for_store(&ctx.store_path) {
         err!("{n}");
     }
     err!(
@@ -884,7 +826,7 @@ fn cmd_status(ctx: &Context) -> Result<i32> {
             fmt_time_opt(t.last_match_at)
         );
     }
-    if let Some(n) = legacy_notice_for(&ctx.store_path) {
+    if let Some(n) = crate::legacy::notice_for_store(&ctx.store_path) {
         out!();
         out!("{n}");
     }
@@ -1220,39 +1162,5 @@ mod tests {
         ]));
         assert!(!ok(&["bootwarden", "frobnicate"]));
         assert!(!ok(&["bootwarden", "accept"]));
-    }
-
-    #[test]
-    fn store_location_warning_detects_volatile_filesystems() {
-        use crate::device::MountEntry;
-        use crate::system::FakeSystem;
-        let m = |point: &str, fstype: &str| MountEntry {
-            maj_min: (0, 1),
-            mount_point: point.as_bytes().to_vec(),
-            options: vec!["rw".into()],
-            fstype: fstype.into(),
-            source: b"none".to_vec(),
-            super_options: vec!["rw".into()],
-        };
-        let sys = FakeSystem::new(vec![]);
-        let tmp = std::env::temp_dir();
-        let tmp = std::fs::canonicalize(&tmp).unwrap();
-        let store = tmp.join("bw-nonexistent-dir").join("x.store");
-        *sys.mounts.lock().unwrap() = vec![m("/", "ext4"), m(tmp.to_str().unwrap(), "tmpfs")];
-        assert!(
-            store_location_warning(&sys, &store)
-                .unwrap()
-                .contains("LOST")
-        );
-        *sys.mounts.lock().unwrap() = vec![m("/", "overlay")];
-        assert!(
-            store_location_warning(&sys, &store)
-                .unwrap()
-                .contains("persistence")
-        );
-        *sys.mounts.lock().unwrap() = vec![m("/", "tmpfs"), m(tmp.to_str().unwrap(), "vfat")];
-        assert!(store_location_warning(&sys, &store).is_none());
-        *sys.mounts.lock().unwrap() = vec![];
-        assert!(store_location_warning(&sys, &store).is_none());
     }
 }

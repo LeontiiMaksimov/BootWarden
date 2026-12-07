@@ -16,6 +16,7 @@ use crate::measure::{MeasureCtx, measure_fresh, resolve_target};
 use crate::model::{Measurement, StoreData, Target, TargetKind};
 use crate::system::{Listing, System};
 use crate::verify::{Diff, compare, disk_in_use_reasons};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 /// Filesystems up to this size are suggested as "probably /boot".
@@ -370,6 +371,44 @@ pub fn prepare_enroll(
     })
 }
 
+/// A warning if the store would live on a filesystem that does not survive
+/// a reboot.
+pub fn store_location_warning(sys: &dyn System, store_path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = store_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let mut probe = dir.to_path_buf();
+    while !probe.exists() {
+        probe = probe.parent()?.to_path_buf();
+    }
+    let canon = std::fs::canonicalize(&probe).ok()?;
+    let mounts = sys.mounts().ok()?;
+    let canon_bytes = canon.as_os_str().as_bytes();
+    let best = mounts
+        .iter()
+        .filter(|m| {
+            let mp = m.mount_point.as_slice();
+            canon_bytes == mp
+                || mp == b"/"
+                || (canon_bytes.starts_with(mp) && canon_bytes.get(mp.len()) == Some(&b'/'))
+        })
+        .max_by_key(|m| m.mount_point.len())?;
+    match best.fstype.as_str() {
+        "tmpfs" | "ramfs" | "rootfs" | "devtmpfs" => Some(format!(
+            "WARNING: {} is on an in-memory filesystem ({}). The store will be LOST at power-off. \
+             Put it on the USB stick's persistent storage with --store.",
+            dir.display(),
+            best.fstype
+        )),
+        "overlay" | "overlayfs" | "aufs" | "squashfs" => Some(format!(
+            "WARNING: {} is on a {} filesystem, typical for live systems without persistence. \
+             Check that this location survives a reboot, or choose another with --store.",
+            dir.display(),
+            best.fstype
+        )),
+        _ => None,
+    }
+}
+
 /// A measured, not yet stored replacement baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptCandidate {
@@ -653,5 +692,39 @@ mod tests {
         sys.devices.lock().unwrap().clear();
         let e = prepare_accept(&sys, store.find("head").unwrap(), &np, &c).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn store_location_warning_detects_volatile_filesystems() {
+        use crate::device::MountEntry;
+        use crate::system::FakeSystem;
+        let m = |point: &str, fstype: &str| MountEntry {
+            maj_min: (0, 1),
+            mount_point: point.as_bytes().to_vec(),
+            options: vec!["rw".into()],
+            fstype: fstype.into(),
+            source: b"none".to_vec(),
+            super_options: vec!["rw".into()],
+        };
+        let sys = FakeSystem::new(vec![]);
+        let tmp = std::env::temp_dir();
+        let tmp = std::fs::canonicalize(&tmp).unwrap();
+        let store = tmp.join("bw-nonexistent-dir").join("x.store");
+        *sys.mounts.lock().unwrap() = vec![m("/", "ext4"), m(tmp.to_str().unwrap(), "tmpfs")];
+        assert!(
+            store_location_warning(&sys, &store)
+                .unwrap()
+                .contains("LOST")
+        );
+        *sys.mounts.lock().unwrap() = vec![m("/", "overlay")];
+        assert!(
+            store_location_warning(&sys, &store)
+                .unwrap()
+                .contains("persistence")
+        );
+        *sys.mounts.lock().unwrap() = vec![m("/", "tmpfs"), m(tmp.to_str().unwrap(), "vfat")];
+        assert!(store_location_warning(&sys, &store).is_none());
+        *sys.mounts.lock().unwrap() = vec![];
+        assert!(store_location_warning(&sys, &store).is_none());
     }
 }
