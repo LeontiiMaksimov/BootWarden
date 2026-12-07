@@ -41,7 +41,7 @@ pub enum WorkerMsg {
     Unlocked(Result<Session>),
     TargetStarted(usize),
     Progress(usize, u64, u64),
-    TargetFinished(usize, TargetReport),
+    TargetFinished(TargetReport),
     VerifyDone(Report),
     Candidates(Result<(Vec<BlockDevice>, Vec<Candidate>)>),
     EnrollPrepared(Vec<(EnrollRow, Result<Prepared>)>),
@@ -153,7 +153,6 @@ pub struct App {
     record_failed: bool,
     cancel: Arc<AtomicBool>,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
-    is_fake: bool,
 }
 
 fn is_ctrl_c(key: &KeyEvent) -> bool {
@@ -198,13 +197,7 @@ impl App {
             record_failed: false,
             cancel,
             now: Arc::new(move || clock.now()),
-            is_fake: sys.is_fake(),
         }
-    }
-
-    /// True if devices are simulated (test builds only).
-    pub fn is_fake(&self) -> bool {
-        self.is_fake
     }
 
     /// Enrolled targets, empty before unlocking.
@@ -739,7 +732,7 @@ impl App {
                 }
                 None
             }
-            WorkerMsg::TargetFinished(_, report) => {
+            WorkerMsg::TargetFinished(report) => {
                 self.reports.insert(report.target_id, report);
                 None
             }
@@ -987,8 +980,8 @@ pub fn run_job(
                             let _ = tx.send(WorkerMsg::Progress(i, done, total));
                         }
                     }
-                    VerifyEvent::Finished(i, report) => {
-                        let _ = tx.send(WorkerMsg::TargetFinished(i, report.clone()));
+                    VerifyEvent::Finished(_, report) => {
+                        let _ = tx.send(WorkerMsg::TargetFinished(report.clone()));
                     }
                 }
             };

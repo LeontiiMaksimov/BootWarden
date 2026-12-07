@@ -1127,12 +1127,11 @@ fn run_tui(_ctx: &Context) -> Result<i32> {
 /// Program entry point. Returns the process exit code.
 pub fn main() -> i32 {
     let cli = Cli::parse();
-    if cfg!(feature = "test-seams") {
-        err!(
-            "bootwarden: this binary was built with the test-seams feature. \
-             Do not rely on it; build with `cargo build --release`."
-        );
-    }
+    #[cfg(feature = "test-seams")]
+    err!(
+        "bootwarden: this binary was built with the test-seams feature. \
+         Do not rely on it; build with `cargo build --release`."
+    );
     let code = match dispatch(cli) {
         Ok(code) => code,
         Err(e) => {

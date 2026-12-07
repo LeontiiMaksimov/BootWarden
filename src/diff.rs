@@ -12,17 +12,6 @@ pub enum ChangeKind {
     Modified,
 }
 
-impl ChangeKind {
-    /// Fixed-width label for listings.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Removed => "removed",
-            Self::Modified => "modified",
-        }
-    }
-}
-
 /// One differing path. `old` is the baseline entry, `new` the current one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {

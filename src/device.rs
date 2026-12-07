@@ -371,13 +371,6 @@ pub struct MountEntry {
 }
 
 impl MountEntry {
-    /// True if either the mount or its superblock is writable.
-    pub fn is_read_write(&self) -> bool {
-        // A mount is writable only if both the mount and the superblock are
-        // `rw`; anything else is read-only.
-        self.options.iter().any(|o| o == "rw") && self.super_options.iter().any(|o| o == "rw")
-    }
-
     /// True if this mount's superblock itself is writable (other mounts of
     /// the same filesystem can then write to it even if this one is `ro`).
     pub fn superblock_writable(&self) -> bool {
@@ -1063,14 +1056,14 @@ PART_ENTRY_TYPE=0FC63DAF-8483-4772-8E79-3D69D8477DE4\nPART_ENTRY_NUMBER=2\nnot a
         assert_eq!(m[1].mount_point, b"/");
         assert_eq!(m[1].fstype, "ext4");
         assert_eq!(m[1].source, b"/dev/sdb1");
-        assert!(m[1].is_read_write());
+        assert_eq!(m[1].options, ["rw", "relatime"]);
+        assert!(m[1].superblock_writable());
         assert_eq!(m[2].mount_point, b"/mnt/my boot");
-        assert!(!m[2].is_read_write());
         assert!(!m[2].superblock_writable());
         assert!(m[2].options.contains(&"noexec".to_owned()));
         assert_eq!(m[3].fstype, "btrfs");
         // Read-only mount of a writable superblock.
-        assert!(!m[4].is_read_write());
+        assert_eq!(m[4].options[0], "ro");
         assert!(m[4].superblock_writable());
     }
 

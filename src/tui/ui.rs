@@ -69,16 +69,16 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
-fn title(app: &App) -> String {
-    format!(
-        " BootWarden {}{} ",
-        env!("CARGO_PKG_VERSION"),
-        if app.is_fake() {
-            " [TEST SEAMS: SIMULATED DEVICES]"
-        } else {
-            ""
-        }
-    )
+/// A binary built with the test seams only ever runs on simulated devices
+/// (see `cli::make_system`); say so on every screen. Release builds do not
+/// contain the text.
+#[cfg(feature = "test-seams")]
+const BUILD_NOTE: &str = " [TEST SEAMS: SIMULATED DEVICES]";
+#[cfg(not(feature = "test-seams"))]
+const BUILD_NOTE: &str = "";
+
+fn title() -> String {
+    format!(" BootWarden {}{BUILD_NOTE} ", env!("CARGO_PKG_VERSION"))
 }
 
 fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
@@ -93,7 +93,7 @@ fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
     else {
         return;
     };
-    let block = Block::bordered().title(title(app));
+    let block = Block::bordered().title(title());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -274,7 +274,7 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
     .areas(area);
 
     f.render_widget(
-        Paragraph::new(format!("{} store {}", title(app), app.store_path.display()))
+        Paragraph::new(format!("{} store {}", title(), app.store_path.display()))
             .style(Style::default().add_modifier(Modifier::REVERSED)),
         top,
     );

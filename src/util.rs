@@ -14,13 +14,6 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// First `n` hex characters of a digest, for compact display.
-pub fn short_hex(bytes: &[u8], n: usize) -> String {
-    let mut s = hex(bytes);
-    s.truncate(n);
-    s
-}
-
 /// Render untrusted bytes (file names, link targets) for a terminal.
 ///
 /// Printable characters are kept. Control characters, the backslash, and any
@@ -204,7 +197,6 @@ mod tests {
     fn hex_encodes() {
         assert_eq!(hex(&[]), "");
         assert_eq!(hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
-        assert_eq!(short_hex(&[0xab, 0xcd, 0xef], 4), "abcd");
     }
 
     #[test]

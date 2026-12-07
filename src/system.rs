@@ -42,10 +42,6 @@ pub trait System: Send + Sync {
     fn is_root(&self) -> bool;
     /// Current time, seconds since the Unix epoch.
     fn now(&self) -> u64;
-    /// True if this is not the real machine (test seam). Shown in output.
-    fn is_fake(&self) -> bool {
-        false
-    }
 }
 
 /// The real machine.
@@ -378,10 +374,6 @@ mod fake {
 
         fn now(&self) -> u64 {
             *self.now.lock().expect("lock")
-        }
-
-        fn is_fake(&self) -> bool {
-            true
         }
     }
 }
