@@ -157,7 +157,9 @@ The variables are read from efivarfs and recorded as a manifest whose
 `Boot####`, `DriverOrder`, `Driver####`, `SysPrepOrder`, `SysPrep####`,
 `SecureBoot`, `SetupMode`, `AuditMode`, `DeployedMode`, `PK`, `KEK`, `db`,
 `dbx`, `dbt`, `dbr`, and shim's `MokListRT` and `MokListXRT`. `BootCurrent`
-is excluded because it always describes the live USB. The digest covers
+is excluded because it always describes the live USB. The `####` of
+numbered variables is accepted in upper- and lower-case hex: the
+specification prints upper case, but firmware parsers accept both. The digest covers
 the 4-byte attribute word followed by the variable data, as efivarfs
 presents it.
 

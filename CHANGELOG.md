@@ -91,6 +91,9 @@ Fixes from a review that attacked the tool as an evil maid would:
 - Helper programs (`lsblk`, `blkid`, `blockdev`) are looked up only in
   the absolute directories of `PATH`; an entry such as `.` no longer makes
   the root process run a program from the current directory.
+- The `efivars` target also measures boot, driver and system preparation
+  entries whose number is written in lower-case hex (`Boot000a`), which
+  firmware accepts; they were ignored before.
 
 ### Added
 

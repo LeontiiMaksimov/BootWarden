@@ -65,11 +65,11 @@ pub fn is_tracked(file_name: &[u8]) -> bool {
         GUID_GLOBAL => {
             GLOBAL_EXACT.contains(&var)
                 || GLOBAL_NUMBERED.iter().any(|prefix| {
-                    var.strip_prefix(prefix).is_some_and(|n| {
-                        n.len() == 4
-                            && n.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
-                    })
+                    // The specification prints the number in upper-case
+                    // hex, but firmware parsers (EDK2's among them) also
+                    // accept lower case, so both spellings are measured.
+                    var.strip_prefix(prefix)
+                        .is_some_and(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_hexdigit()))
                 })
         }
         GUID_SECURITY_DB => SECURITY_DB_EXACT.contains(&var),
@@ -159,6 +159,7 @@ mod tests {
             "BootNext",
             "Boot0000",
             "Boot00AF",
+            "Boot00af",
             "Driver0001",
             "SysPrep0003",
             "SecureBoot",
@@ -182,8 +183,8 @@ mod tests {
             "BootCurrent",
             "Boot000",
             "Boot00000",
-            "Boot00af",
             "Boot00GZ",
+            "Boot 0af",
             "Timeout",
             "Lang",
             "OsIndications",
