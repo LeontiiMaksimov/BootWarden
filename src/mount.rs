@@ -169,17 +169,7 @@ fn refuse_hidden_partition_table(dev: &BlockDevice) -> Result<()> {
     f.read_exact(&mut sector)
         .map_err(|e| mount_err(format!("cannot read {}: {e}", dev.path.display())))?;
     if crate::layout::has_partition_table(&sector) {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            format!(
-                "the first sector of {} holds a partition table besides the filesystem. Linux \
-                 ignores it, but a boot loader may follow it to a filesystem that file mode \
-                 never sees. Normal installers do not create this: treat it as tampering unless \
-                 you know why it is there, and do not enroll this filesystem again to get past \
-                 it. A raw target on this partition measures every byte",
-                dev.path.display()
-            ),
-        ));
+        return Err(crate::measure::hidden_partition_table(dev, None));
     }
     Ok(())
 }

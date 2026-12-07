@@ -61,18 +61,7 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
     if !dev.is_top_level()
         && let Some(pt) = &dev.pttype
     {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            format!(
-                "{} holds a partition table ({}) besides its filesystem. Linux ignores it, but a \
-                 boot loader may follow it to a filesystem that file mode never sees. Normal \
-                 installers do not create this: treat it as tampering unless you know why it is \
-                 there, and do not enroll this filesystem again to get past it. A raw target on \
-                 this partition measures every byte",
-                dev.path.display(),
-                crate::util::sanitize(pt)
-            ),
-        ));
+        return Err(hidden_partition_table(dev, Some(pt)));
     }
     let fstype = dev.fstype.as_deref().ok_or_else(|| {
         Error::new(
@@ -164,6 +153,24 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
         },
         warnings,
     })
+}
+
+/// The refusal of file mode for a filesystem that also carries a partition
+/// table (`pt`, if its type is known).
+pub(crate) fn hidden_partition_table(dev: &BlockDevice, pt: Option<&str>) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "{} holds a partition table{} besides its filesystem. Linux ignores it, but a boot \
+             loader may follow it to a filesystem that file mode never sees. Normal installers \
+             do not create this: treat it as tampering unless you know why it is there, and do \
+             not enroll this filesystem again to get past it. A raw target on this partition \
+             measures every byte",
+            dev.path.display(),
+            pt.map(|p| format!(" ({})", crate::util::sanitize(p)))
+                .unwrap_or_default()
+        ),
+    )
 }
 
 /// Derive the region to measure from the device's current content.
