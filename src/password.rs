@@ -130,7 +130,21 @@ fn open_tty() -> Result<File> {
 /// Ctrl-C and Ctrl-D (on an empty line) cancel with
 /// [`ErrorKind::Interrupted`]. The terminal state is restored on every path.
 pub fn prompt_password(prompt: &str) -> Result<Zeroizing<String>> {
-    let mut tty = open_tty()?;
+    let tty = open_tty()?;
+    let buf = read_raw_line(tty, prompt, false, "password entry cancelled")?;
+    finish(buf)
+}
+
+/// Read one line from the terminal with the line discipline switched off,
+/// so that Ctrl-C arrives as a key (and cancels) instead of as a signal that
+/// the blocked read would not notice. With `echo`, typed characters are
+/// shown (and erased by Backspace); without, nothing is shown.
+fn read_raw_line(
+    mut tty: File,
+    prompt: &str,
+    echo: bool,
+    cancelled: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
     let original = termios::tcgetattr(&tty)
         .map_err(|e| pw_err(format!("cannot read terminal settings: {e}")))?;
     let mut raw = original.clone();
@@ -147,48 +161,44 @@ pub fn prompt_password(prompt: &str) -> Result<Zeroizing<String>> {
     termios::tcsetattr(guard.tty, SetArg::TCSAFLUSH, &raw)
         .map_err(|e| pw_err(format!("cannot change terminal settings: {e}")))?;
 
-    let io = |e: std::io::Error| pw_err(format!("terminal error: {e}"));
+    let io = |e: std::io::Error| pw_err(format!("terminal error: {}", crate::error::io_text(&e)));
     tty.write_all(prompt.as_bytes()).map_err(io)?;
     tty.flush().map_err(io)?;
 
     let mut buf = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD_BYTES + 8));
     let mut byte = Zeroizing::new([0u8; 1]);
+    let cancel = || Error::new(ErrorKind::Interrupted, cancelled);
     let outcome = loop {
         match tty.read(&mut byte[..]) {
-            Ok(0) => {
-                break Err(Error::new(
-                    ErrorKind::Interrupted,
-                    "password entry cancelled",
-                ));
-            }
+            Ok(0) => break Err(cancel()),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => break Err(io(e)),
         }
         match byte[0] {
             b'\n' | b'\r' => break Ok(()),
-            0x03 => {
-                break Err(Error::new(
-                    ErrorKind::Interrupted,
-                    "password entry cancelled",
-                ));
-            }
-            0x04 if buf.is_empty() => {
-                break Err(Error::new(
-                    ErrorKind::Interrupted,
-                    "password entry cancelled",
-                ));
-            }
+            0x03 => break Err(cancel()),
+            0x04 if buf.is_empty() => break Err(cancel()),
             0x04 => break Ok(()),
             0x7f | 0x08 => {
                 // Remove one UTF-8 character.
+                let mut removed = false;
                 while let Some(b) = buf.pop() {
+                    removed = true;
                     if b & 0xC0 != 0x80 {
                         break;
                     }
                 }
+                if echo && removed {
+                    let _ = tty.write_all(b"\x08 \x08");
+                }
             }
             0x15 => {
+                if echo {
+                    for _ in 0..String::from_utf8_lossy(&buf).chars().count() {
+                        let _ = tty.write_all(b"\x08 \x08");
+                    }
+                }
                 buf.iter_mut().for_each(|b| *b = 0);
                 buf.clear();
             }
@@ -196,22 +206,27 @@ pub fn prompt_password(prompt: &str) -> Result<Zeroizing<String>> {
             b => {
                 if buf.len() >= MAX_PASSWORD_BYTES {
                     break Err(pw_err(format!(
-                        "password is longer than {MAX_PASSWORD_BYTES} bytes"
+                        "input is longer than {MAX_PASSWORD_BYTES} bytes"
                     )));
                 }
                 buf.push(b);
+                if echo {
+                    let _ = tty.write_all(&[b]);
+                }
             }
         }
+        let _ = tty.flush();
     };
     let _ = tty.write_all(b"\n");
     drop(guard);
     outcome?;
-    finish(buf)
+    Ok(buf)
 }
 
 /// Read a line of visible text from the terminal (for confirmations).
+/// Ctrl-C cancels: nothing is changed.
 pub fn prompt_line(prompt: &str) -> Result<String> {
-    let mut tty = OpenOptions::new()
+    let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
@@ -222,24 +237,7 @@ pub fn prompt_line(prompt: &str) -> Result<String> {
                  changed. Run the command in a terminal, or add --yes to confirm without review",
             )
         })?;
-    let io = |e: std::io::Error| Error::io("terminal error", e);
-    tty.write_all(prompt.as_bytes()).map_err(io)?;
-    tty.flush().map_err(io)?;
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match tty.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) => {
-                if line.len() < 256 {
-                    line.push(byte[0]);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(io(e)),
-        }
-    }
+    let line = read_raw_line(tty, prompt, true, "cancelled; nothing was changed")?;
     Ok(String::from_utf8_lossy(&line).trim().to_owned())
 }
 
@@ -281,6 +279,37 @@ pub fn obtain_new(source: &PasswordSource, what: &str) -> Result<Zeroizing<Strin
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    /// Run [`read_raw_line`] on a pseudo-terminal fed with `keys`.
+    fn raw_line_from(keys: &[u8], echo: bool) -> (Result<Zeroizing<Vec<u8>>>, Vec<u8>) {
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut master = File::from(pty.master);
+        let slave = File::from(pty.slave);
+        master.write_all(keys).unwrap();
+        let result = read_raw_line(slave, "> ", echo, "cancelled");
+        let mut shown = vec![0u8; 256];
+        let n = nix::unistd::read(&master, &mut shown).unwrap_or(0);
+        shown.truncate(n);
+        (result, shown)
+    }
+
+    #[test]
+    fn ctrl_c_at_a_prompt_cancels_instead_of_waiting() {
+        // Before, a confirmation prompt read in canonical mode: Ctrl-C only
+        // set the signal flag, the read went on, and the next line typed
+        // (often a new command) was taken as the answer.
+        for echo in [true, false] {
+            let (r, _) = raw_line_from(b"ACC\x03", echo);
+            assert_eq!(r.unwrap_err().kind(), ErrorKind::Interrupted);
+        }
+        let (r, shown) = raw_line_from(b"ACCX\x7fEPT\r", true);
+        assert_eq!(r.unwrap().as_slice(), b"ACCEPT");
+        assert!(shown.windows(3).any(|w| w == b"\x08 \x08"), "{shown:?}");
+        // Without echo nothing typed is shown.
+        let (r, shown) = raw_line_from(b"secret\r", false);
+        assert_eq!(r.unwrap().as_slice(), b"secret");
+        assert!(!shown.windows(6).any(|w| w == b"secret"));
+    }
 
     #[test]
     fn file_password_strips_one_line_ending_only() {
