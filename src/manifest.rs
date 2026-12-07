@@ -12,11 +12,12 @@
 use crate::codec::{Reader, Writer};
 use crate::error::{Error, ErrorKind, Result};
 use sha2::{Digest as _, Sha256};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A SHA-256 digest.
@@ -336,8 +337,9 @@ impl Default for WalkOptions {
     }
 }
 
+/// An entry found by the listing pass, to be hashed by the second pass.
+/// Only the relative path is kept; the absolute one is rebuilt when needed.
 struct Pending {
-    abs: PathBuf,
     rel: Vec<u8>,
     kind: EntryKind,
     size: u64,
@@ -385,21 +387,23 @@ pub fn walk_tree(
     // Pass 1: enumerate every entry.
     let mut pending: Vec<Pending> = Vec::new();
     let mut path_bytes: usize = 0;
-    let mut stack: Vec<(PathBuf, Vec<u8>)> = vec![(root.to_path_buf(), Vec::new())];
-    while let Some((dir, rel)) = stack.pop() {
+    // Directories still to be listed, by relative path.
+    let mut stack: Vec<Vec<u8>> = vec![Vec::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = root.join(OsStr::from_bytes(&rel));
         if cancel.load(Ordering::Relaxed) {
             return Err(interrupted());
         }
         let rd = fs::read_dir(&dir).map_err(|e| measure_err(&dir, "cannot list directory", e))?;
         for ent in rd {
             let ent = ent.map_err(|e| measure_err(&dir, "cannot read directory entry in", e))?;
-            let name = ent.file_name().into_vec();
-            let abs = dir.join(ent.file_name());
+            let name = ent.file_name();
+            let abs = dir.join(&name);
             let mut child_rel = rel.clone();
             if !child_rel.is_empty() {
                 child_rel.push(b'/');
             }
-            child_rel.extend_from_slice(&name);
+            child_rel.extend_from_slice(name.as_bytes());
 
             let meta =
                 fs::symlink_metadata(&abs).map_err(|e| measure_err(&abs, "cannot stat", e))?;
@@ -447,10 +451,9 @@ pub fn walk_tree(
                 ));
             }
             if kind == EntryKind::Dir {
-                stack.push((abs.clone(), child_rel.clone()));
+                stack.push(child_rel.clone());
             }
             pending.push(Pending {
-                abs,
                 rel: child_rel,
                 kind,
                 size: if kind == EntryKind::File {
@@ -483,12 +486,15 @@ pub fn walk_tree(
         }
         let entry = match p.kind {
             EntryKind::File => {
-                let (size, digest) = hash_file(&p, &mut buf, &mut done, total, progress, cancel)?;
+                let abs = root.join(OsStr::from_bytes(&p.rel));
+                let (size, digest) =
+                    hash_file(&abs, &p, &mut buf, &mut done, total, progress, cancel)?;
                 Entry::file(p.rel, size, digest)
             }
             EntryKind::Symlink => {
-                let target = fs::read_link(&p.abs)
-                    .map_err(|e| measure_err(&p.abs, "cannot read link", e))?;
+                let abs = root.join(OsStr::from_bytes(&p.rel));
+                let target =
+                    fs::read_link(&abs).map_err(|e| measure_err(&abs, "cannot read link", e))?;
                 Entry::symlink(p.rel, target.into_os_string().into_vec())
             }
             other => Entry::bare(p.rel, other),
@@ -500,6 +506,7 @@ pub fn walk_tree(
 }
 
 fn hash_file(
+    abs: &Path,
     p: &Pending,
     buf: &mut [u8],
     done: &mut u64,
@@ -516,11 +523,11 @@ fn hash_file(
     let mut f: File = OpenOptions::new()
         .read(true)
         .custom_flags(nofollow)
-        .open(&p.abs)
-        .map_err(|e| measure_err(&p.abs, "cannot open", e))?;
+        .open(abs)
+        .map_err(|e| measure_err(abs, "cannot open", e))?;
     let meta = f
         .metadata()
-        .map_err(|e| measure_err(&p.abs, "cannot stat open file", e))?;
+        .map_err(|e| measure_err(abs, "cannot stat open file", e))?;
     if !meta.is_file() || meta.dev() != p.dev || meta.ino() != p.ino {
         return Err(Error::new(
             ErrorKind::Measure,
@@ -540,7 +547,7 @@ fn hash_file(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(measure_err(&p.abs, "read error in", e)),
+            Err(e) => return Err(measure_err(abs, "read error in", e)),
         };
         h.update(&buf[..n]);
         read_total += n as u64;
@@ -565,7 +572,6 @@ fn hash_file(
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
-    use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
 
     fn no_progress(_: u64, _: u64) {}
@@ -848,7 +854,6 @@ mod tests {
         fs::write(&p, b"x").unwrap();
         let meta = fs::symlink_metadata(&p).unwrap();
         let pending = Pending {
-            abs: p.clone(),
             rel: b"f".to_vec(),
             kind: EntryKind::File,
             size: 1,
@@ -864,6 +869,7 @@ mod tests {
             let mut buf = vec![0u8; 64];
             let mut done = 0;
             let r = hash_file(
+                &p,
                 &pending,
                 &mut buf,
                 &mut done,
