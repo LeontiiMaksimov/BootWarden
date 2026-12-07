@@ -1,24 +1,65 @@
 [package]
-name = "efisigner"
-version = "0.1.0"
+name = "bootwarden"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Detect evil maid tampering of unencrypted boot material from a trusted live USB"
+license = "GPL-3.0-only"
+readme = "README.md"
+keywords = ["security", "boot", "integrity", "evil-maid", "tamper-detection"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lib]
+name = "bootwarden"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bootwarden"
+path = "src/main.rs"
+
+[features]
+default = ["tui"]
+# The interactive terminal interface. Disable for a smaller, CLI-only build.
+tui = ["dep:ratatui"]
+# Compiles in test-only seams (fake device list, directories standing in for
+# mounted filesystems). NEVER enable this for a binary you rely on. It is
+# switched on automatically for `cargo test` through the self dev-dependency
+# below and is absent from `cargo build --release`.
+test-seams = []
 
 [dependencies]
-# GUI / TUI
-ratatui = "0.26"
-crossterm = "0.27"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
+nix = { version = "0.32", default-features = false, features = ["fs", "mount", "poll", "sched", "term", "user"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
+signal-hook = { version = "0.3", default-features = false }
 
-# Cryptography
-argon2 = "0.5"
-aes = "0.8"
-cbc = "0.1"
-cipher = "0.4"
-sha3 = "0.10"
-hex = "0.4"
-rand = "0.8"
+[dev-dependencies]
+bootwarden = { path = ".", features = ["test-seams"] }
 
-# Utils
-chrono = "0.4"
-anyhow = "1.0"
-walkdir = "2"
+[profile.release]
+overflow-checks = true
+debug-assertions = false
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+opt-level = 3
 
+# Keep the KDF and hashes fast in test builds; everything else stays debug.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
