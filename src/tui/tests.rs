@@ -308,7 +308,9 @@ fn password_is_masked_and_editable() {
     r.press(key(KeyCode::Backspace));
     let screen = r.screen(100, 30);
     assert!(!screen.contains("hunter"));
-    assert!(screen.contains("******_"));
+    // Neither the password nor its length is shown.
+    assert!(!screen.contains('*'));
+    assert!(screen.contains("(typed, hidden)"));
     let Mode::Unlock { input, .. } = &r.app.mode else {
         panic!()
     };
@@ -385,7 +387,10 @@ fn enroll_verify_tamper_accept_flow() {
         assert_eq!(h.title, "MISMATCH");
         assert_eq!(h.level, Level::Bad);
         assert_eq!(r.app.exit_code(), crate::verify::EXIT_MISMATCH);
-        assert!(h.advice[0].contains("Do NOT type your disk passphrase"));
+        assert!(
+            r.screen(140, 30)
+                .contains("Do NOT type your disk passphrase")
+        );
         assert_eq!(r.baseline("boot"), boot_before);
         assert_eq!(r.baseline("disk-head"), head_before);
         assert_eq!(r.app.session.as_ref().unwrap().data.verify_count, run);
@@ -784,5 +789,141 @@ fn detail_view_wraps_long_lines_and_scrolling_is_clamped() {
     r.press(key(KeyCode::Up));
     assert_ne!(r.screen(60, 12), bottom);
     r.press(key(KeyCode::Home));
-    assert!(r.screen(60, 12).contains("Kind:"));
+    assert!(r.screen(60, 12).contains("MISMATCH:"));
+}
+
+#[test]
+fn password_length_is_hidden_and_ctrl_u_clears() {
+    let mut r = Rig::new("tui-pwlen");
+    r.type_str("a");
+    let one = r.screen(100, 30);
+    r.type_str("bcdefghijklmnop");
+    let many = r.screen(100, 30);
+    // The screen does not change with the number of characters typed.
+    assert_eq!(one, many);
+    r.press(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    let Mode::Unlock { input, .. } = &r.app.mode else {
+        panic!()
+    };
+    assert!(input.is_empty(), "Ctrl-U clears, and is not typed as 'u'");
+    assert!(!r.screen(100, 30).contains("(typed, hidden)"));
+}
+
+#[test]
+fn the_accept_prompt_is_visible_at_80x24_however_long_the_diff() {
+    let mut r = Rig::unlocked("tui-accept-80");
+    r.enroll_recommended();
+    for i in 0..40 {
+        fs::write(r.m.boot.join(format!("module-{i}.ko")), b"m").unwrap();
+    }
+    r.press(ch('v'));
+    r.app.selected = 3;
+    r.press(ch('a'));
+    assert!(matches!(r.app.mode, Mode::Confirm { .. }));
+    let screen = r.screen(80, 24);
+    assert!(
+        screen.contains("Type ACCEPT and press Enter to confirm"),
+        "{screen}"
+    );
+    assert!(screen.contains("Esc: cancel"));
+    assert!(screen.contains("more below"));
+    // Scrolling the list does not type into the confirmation.
+    r.press(key(KeyCode::PageDown));
+    let Mode::Confirm { input, scroll, .. } = &r.app.mode else {
+        panic!()
+    };
+    assert!(input.is_empty());
+    assert!(*scroll > 0);
+    for _ in 0..10 {
+        r.press(key(KeyCode::PageDown));
+    }
+    let screen = r.screen(80, 24);
+    assert!(screen.contains("module-39.ko"), "{screen}");
+}
+
+#[test]
+fn key_hints_and_verdict_fit_at_80x24_and_small_terminals_degrade() {
+    let mut r = Rig::unlocked("tui-80x24");
+    r.enroll_recommended();
+    fs::write(r.m.boot.join("vmlinuz"), b"changed").unwrap();
+    r.press(ch('v'));
+    let screen = r.screen(80, 24);
+    for needle in [
+        "MISMATCH",
+        "Do NOT type your disk passphrase",
+        "assume the machine was tampered with",
+        "?: help",
+        "q: quit",
+    ] {
+        assert!(screen.contains(needle), "{needle} missing:\n{screen}");
+    }
+    // Below 60x20 the table gives way to the verdict and the keys.
+    let small = r.screen(50, 14);
+    assert!(small.contains("MISMATCH"));
+    assert!(small.contains("Do NOT type"));
+    assert!(small.lines().last().unwrap().contains("q: quit"), "{small}");
+    // Help scrolls and closes.
+    r.press(ch('?'));
+    assert!(matches!(r.app.mode, Mode::Help { .. }));
+    let help = r.screen(80, 24);
+    assert!(help.contains("MATCH, BUT NOT TRUSTWORTHY") || help.contains("NOT VERIFIED"));
+    r.press(key(KeyCode::End));
+    assert!(r.screen(80, 24).contains("accept --changed"));
+    assert!(matches!(r.app.mode, Mode::Help { .. }));
+    r.press(ch('x'));
+    assert!(matches!(r.app.mode, Mode::Dashboard));
+}
+
+#[test]
+fn no_color_draws_no_colours_but_keeps_the_banner_visible() {
+    use ratatui::style::{Color, Modifier};
+    let mut r = Rig::unlocked("tui-nocolor");
+    r.enroll_recommended();
+    r.press(ch('v'));
+    r.app.no_color = true;
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| ui::draw(f, &r.app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let mut reversed = 0;
+    for cell in buf.content() {
+        assert_eq!(cell.fg, Color::Reset);
+        assert_eq!(cell.bg, Color::Reset);
+        if cell.modifier.contains(Modifier::REVERSED) {
+            reversed += 1;
+        }
+    }
+    assert!(reversed > 80, "the banner is shown in reverse video");
+}
+
+#[test]
+fn first_enrollment_preselects_the_recommended_targets_and_shows_progress() {
+    let mut r = Rig::unlocked("tui-preselect");
+    r.press(ch('e'));
+    let Mode::Enroll { rows, checked, .. } = &r.app.mode else {
+        panic!()
+    };
+    for (row, c) in rows.iter().zip(checked) {
+        assert_eq!(*c, row.candidate.recommended);
+    }
+    assert!(r.app.status.contains("are selected"));
+    // Progress of the measurement names what is being measured.
+    let job = r.app.on_key(key(KeyCode::Enter));
+    let running = r.app.running.as_ref().unwrap();
+    assert!(running.items.len() > 1);
+    assert!(running.items.iter().any(|i| i.starts_with("disk-head")));
+    r.pump(job);
+    assert!(matches!(r.app.mode, Mode::Message { .. }));
+}
+
+#[test]
+fn the_verdict_stays_on_the_terminal_in_command_line_words() {
+    let mut r = Rig::unlocked("tui-exit-headline");
+    r.enroll_recommended();
+    fs::write(r.m.boot.join("vmlinuz"), b"changed").unwrap();
+    r.press(ch('v'));
+    let screen_words = &r.app.headline.as_ref().unwrap().advice;
+    assert!(screen_words.iter().any(|a| a.contains("press Enter")));
+    let exit = r.app.exit_headline.as_ref().unwrap();
+    assert_eq!(exit.title, "MISMATCH");
+    assert!(exit.advice.iter().any(|a| a.contains("bootwarden accept")));
 }

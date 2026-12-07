@@ -44,9 +44,17 @@ pub enum WorkerMsg {
     Progress(usize, u64, u64),
     TargetFinished(TargetReport),
     VerifyDone(Report),
-    Candidates(Result<(Vec<BlockDevice>, Vec<Candidate>)>),
+    Candidates(Result<CandidateList>),
     EnrollPrepared(Vec<(EnrollRow, Result<Prepared>)>),
     AcceptPrepared(Result<AcceptCandidate>),
+}
+
+/// What the enrollment screen offers.
+pub struct CandidateList {
+    pub devices: Vec<BlockDevice>,
+    pub candidates: Vec<Candidate>,
+    /// Why disks with something to enroll have no recommendation.
+    pub excluded: Vec<String>,
 }
 
 /// One row of the enrollment screen.
@@ -102,9 +110,12 @@ pub enum Mode {
         checked: Vec<bool>,
         selected: usize,
     },
+    /// A change that must be confirmed by typing a word. Full screen, the
+    /// body scrolls and the prompt stays visible.
     Confirm {
         kind: ConfirmKind,
         input: String,
+        scroll: usize,
     },
     /// A scrollable message that must be acknowledged.
     Message {
@@ -112,16 +123,20 @@ pub enum Mode {
         lines: Vec<String>,
         scroll: usize,
     },
-    Help,
+    Help {
+        scroll: usize,
+    },
 }
 
 /// A background job in progress.
 pub struct Running {
     pub label: String,
-    /// Index of the target being measured, with bytes done and total.
+    /// Index of the item being measured, with bytes done and total.
     pub current: Option<(usize, u64, u64)>,
-    /// Target ids in the order they are being verified.
+    /// Target ids in the order they are being verified (verification only).
     pub order: Vec<u32>,
+    /// What each index stands for, for the progress line.
+    pub items: Vec<String>,
 }
 
 /// All state of the interactive interface.
@@ -141,6 +156,9 @@ pub struct App {
     pub reports: HashMap<u32, TargetReport>,
     /// Headline of the last verification run in this session.
     pub headline: Option<Headline>,
+    /// The same, worded for the command line: printed when the interface
+    /// closes, so that the verdict stays on the terminal.
+    pub exit_headline: Option<Headline>,
     pub running: Option<Running>,
     pub quit: bool,
     /// Largest useful scroll offset of the view drawn last. Written by the
@@ -148,7 +166,9 @@ pub struct App {
     pub scroll_limit: std::cell::Cell<usize>,
     quit_when_idle: bool,
     /// True if the last verification could not be recorded in the store.
-    record_failed: bool,
+    pub record_failed: bool,
+    /// Draw without colours (the `NO_COLOR` convention).
+    pub no_color: bool,
     cancel: Arc<AtomicBool>,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -190,10 +210,12 @@ impl App {
             reports: HashMap::new(),
             scroll_limit: std::cell::Cell::new(usize::MAX),
             headline: None,
+            exit_headline: None,
             running: None,
             quit: false,
             quit_when_idle: false,
             record_failed: false,
+            no_color: false,
             cancel,
             now: Arc::new(move || clock.now()),
         }
@@ -265,10 +287,15 @@ impl App {
     }
 
     fn start(&mut self, label: &str, order: Vec<u32>) {
+        self.start_items(label, order, Vec::new());
+    }
+
+    fn start_items(&mut self, label: &str, order: Vec<u32>, items: Vec<String>) {
         self.running = Some(Running {
             label: label.to_owned(),
             current: None,
             order,
+            items,
         });
     }
 
@@ -282,7 +309,11 @@ impl App {
             self.reports.remove(&t.id);
         }
         self.headline = None;
-        self.start("Verifying", targets.iter().map(|t| t.id).collect());
+        self.start_items(
+            "Verifying",
+            targets.iter().map(|t| t.id).collect(),
+            targets.iter().map(|t| t.name.clone()).collect(),
+        );
         self.set_status(Level::Warn, "Verifying...");
         let enrolled = targets.len();
         Some(Job::Verify { targets, enrolled })
@@ -317,8 +348,8 @@ impl App {
                 self.key_message(key);
                 None
             }
-            Mode::Help => {
-                self.mode = Mode::Dashboard;
+            Mode::Help { .. } => {
+                self.key_help(key);
                 None
             }
         }
@@ -343,6 +374,18 @@ impl App {
             }
             KeyCode::Backspace => {
                 input.pop();
+                None
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.clear();
+                None
+            }
+            // Other control and Alt combinations are not part of a password.
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 None
             }
             KeyCode::Char(c) => {
@@ -432,13 +475,14 @@ impl App {
                             name: t.name.clone(),
                         },
                         input: String::new(),
+                        scroll: 0,
                     };
                 }
                 None
             }
             KeyCode::Char('a') => self.start_accept(),
             KeyCode::Char('?') | KeyCode::Char('h') | KeyCode::F(1) => {
-                self.mode = Mode::Help;
+                self.mode = Mode::Help { scroll: 0 };
                 None
             }
             _ => None,
@@ -453,9 +497,10 @@ impl App {
             }
             _ => self.selected_target().cloned(),
         }?;
-        self.start(
-            &format!("Measuring {} for a new baseline", target.name),
+        self.start_items(
+            "Measuring for a new baseline",
             Vec::new(),
+            vec![target.name.clone()],
         );
         Some(Job::PrepareAccept(Box::new(target)))
     }
@@ -515,6 +560,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.mode = Mode::Dashboard;
+                self.set_status(Level::Good, "Nothing was enrolled.");
                 None
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -558,7 +604,11 @@ impl App {
                     return None;
                 }
                 self.mode = Mode::Dashboard;
-                self.start("Measuring new targets", Vec::new());
+                let items = picked
+                    .iter()
+                    .map(|r| format!("{} {}", r.candidate.kind.name(), r.device_desc))
+                    .collect();
+                self.start_items("Measuring new targets", Vec::new(), items);
                 Some(Job::PrepareEnroll(picked))
             }
             _ => None,
@@ -566,9 +616,16 @@ impl App {
     }
 
     fn key_confirm(&mut self, key: KeyEvent) -> Option<Job> {
-        let Mode::Confirm { kind, input } = &mut self.mode else {
+        let limit = self.scroll_limit.get();
+        let Mode::Confirm {
+            kind,
+            input,
+            scroll,
+        } = &mut self.mode
+        else {
             return None;
         };
+        let at = (*scroll).min(limit);
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Dashboard;
@@ -577,8 +634,17 @@ impl App {
             KeyCode::Backspace => {
                 input.pop();
             }
+            KeyCode::Down => *scroll = at.saturating_add(1).min(limit),
+            KeyCode::Up => *scroll = at.saturating_sub(1),
+            KeyCode::PageDown => *scroll = at.saturating_add(15).min(limit),
+            KeyCode::PageUp => *scroll = at.saturating_sub(15),
             KeyCode::Char(c) => {
-                if input.len() < 16 && c.is_ascii_alphabetic() {
+                if input.len() < 16
+                    && c.is_ascii_alphabetic()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
                     input.push(c.to_ascii_uppercase());
                 }
             }
@@ -644,6 +710,24 @@ impl App {
         self.headline = None;
         if self.save_or_revert(before) {
             self.set_status(Level::Warn, done);
+        }
+    }
+
+    fn key_help(&mut self, key: KeyEvent) {
+        let limit = self.scroll_limit.get();
+        let Mode::Help { scroll } = &mut self.mode else {
+            return;
+        };
+        let at = (*scroll).min(limit);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => *scroll = at.saturating_add(1).min(limit),
+            KeyCode::Up | KeyCode::Char('k') => *scroll = at.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *scroll = at.saturating_add(15).min(limit),
+            KeyCode::PageUp => *scroll = at.saturating_sub(15),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = limit,
+            // Any other key closes the help.
+            _ => self.mode = Mode::Dashboard,
         }
     }
 
@@ -749,7 +833,8 @@ impl App {
 
     /// Show a finished verification and record it in the store.
     fn verify_done(&mut self, report: Report) {
-        let headline = report.headline();
+        let headline = report.headline_for(crate::verify::Interface::Tui);
+        let report_cli_headline = report.headline();
         let mut status = (
             headline.level,
             format!("Verification finished: {}", headline.title),
@@ -780,12 +865,18 @@ impl App {
             self.reports.insert(t.target_id, t);
         }
         self.headline = Some(headline);
+        self.exit_headline = Some(report_cli_headline);
         self.set_status(status.0, status.1);
     }
 
-    /// Open the enrollment screen with what could be enrolled.
-    fn show_candidates(&mut self, result: Result<(Vec<BlockDevice>, Vec<Candidate>)>) {
-        let (devices, candidates) = match result {
+    /// Open the enrollment screen with what could be enrolled. On a store
+    /// without targets the recommended rows are selected already.
+    fn show_candidates(&mut self, result: Result<CandidateList>) {
+        let CandidateList {
+            devices,
+            candidates,
+            excluded,
+        } = match result {
             Ok(found) => found,
             Err(e) => {
                 self.set_status(Level::Bad, format!("Cannot list devices: {e}"));
@@ -812,16 +903,27 @@ impl App {
                 }
             })
             .collect();
-        let checked = vec![false; rows.len()];
+        let first_run = self.targets().is_empty();
+        let checked: Vec<bool> = rows
+            .iter()
+            .map(|r| first_run && r.candidate.recommended && !r.already_enrolled)
+            .collect();
+        let mut status = if checked.iter().any(|c| *c) {
+            "The recommended targets (*) are selected. Check that they are on the internal disk, \
+             then press Enter to enroll them."
+                .to_owned()
+        } else {
+            "Space selects a row, r selects everything recommended (*), Enter enrolls.".to_owned()
+        };
+        if !excluded.is_empty() {
+            status.push_str(&format!(" Not recommended: {}.", excluded.join("; ")));
+        }
         self.mode = Mode::Enroll {
             rows,
             checked,
             selected: 0,
         };
-        self.set_status(
-            Level::Good,
-            "Space selects, r selects everything recommended, Enter enrolls, Esc goes back.",
-        );
+        self.set_status(Level::Good, status);
     }
 
     /// Ask for confirmation of a measured new baseline, if it differs.
@@ -840,6 +942,7 @@ impl App {
                         candidate: Box::new(candidate),
                     },
                     input: String::new(),
+                    scroll: 0,
                 };
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {
@@ -911,6 +1014,7 @@ fn prepare_row(
     sys: &dyn System,
     listing: &Listing,
     candidate: &Candidate,
+    progress: &(dyn Fn(u64, u64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Prepared> {
     if cancel.load(Ordering::Relaxed) {
@@ -925,7 +1029,7 @@ fn prepare_row(
             )
         })?),
     };
-    prepare_enroll(sys, listing, dev, candidate.kind, &|_, _| {}, cancel)
+    prepare_enroll(sys, listing, dev, candidate.kind, progress, cancel)
 }
 
 /// Run one job. Called on a worker thread; `tx` carries the results back.
@@ -967,23 +1071,51 @@ pub fn run_job(
         }
         Job::ListCandidates => {
             let result = Listing::take(sys).map(|listing| {
-                let cands = crate::ops::candidates(
+                let candidates = crate::ops::candidates(
                     &listing.devices,
                     &listing.mounts,
                     sys.efivars_dir().is_some(),
                 );
-                (listing.devices, cands)
+                let excluded = listing
+                    .devices
+                    .iter()
+                    .filter(|top| top.is_top_level())
+                    .filter(|top| {
+                        let subtree = crate::device::subtree_of(&listing.devices, top);
+                        candidates.iter().any(|c| {
+                            c.device(&listing.devices)
+                                .is_some_and(|d| subtree.iter().any(|s| s.kname == d.kname))
+                        })
+                    })
+                    .filter_map(|top| {
+                        crate::ops::not_recommended_because(&listing.devices, &listing.mounts, top)
+                            .map(|why| format!("{}: {why}", top.path.display()))
+                    })
+                    .collect();
+                CandidateList {
+                    devices: listing.devices,
+                    candidates,
+                    excluded,
+                }
             });
             send(WorkerMsg::Candidates(result));
         }
         Job::PrepareEnroll(rows) => {
             // One listing for all rows; each device is looked up in it.
             let listing = Listing::take(sys);
+            let throttle = crate::util::Throttle::new();
             let results = rows
                 .into_iter()
-                .map(|row| {
+                .enumerate()
+                .map(|(i, row)| {
+                    send(WorkerMsg::TargetStarted(i));
+                    let progress = |done: u64, total: u64| {
+                        if throttle.ready(done, total) {
+                            send(WorkerMsg::Progress(i, done, total));
+                        }
+                    };
                     let result = match &listing {
-                        Ok(listing) => prepare_row(sys, listing, &row.candidate, cancel),
+                        Ok(listing) => prepare_row(sys, listing, &row.candidate, &progress, cancel),
                         Err(e) => Err(Error::new(e.kind(), format!("cannot list devices: {e}"))),
                     };
                     (row, result)
@@ -992,11 +1124,15 @@ pub fn run_job(
             send(WorkerMsg::EnrollPrepared(results));
         }
         Job::PrepareAccept(target) => {
+            let throttle = crate::util::Throttle::new();
+            send(WorkerMsg::TargetStarted(0));
+            let progress = |done: u64, total: u64| {
+                if throttle.ready(done, total) {
+                    send(WorkerMsg::Progress(0, done, total));
+                }
+            };
             send(WorkerMsg::AcceptPrepared(crate::ops::prepare_accept(
-                sys,
-                &target,
-                &|_, _| {},
-                cancel,
+                sys, &target, &progress, cancel,
             )));
         }
     }

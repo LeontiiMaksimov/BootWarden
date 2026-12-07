@@ -1,15 +1,24 @@
 //! Drawing. Pure functions from [`App`] state to a frame; nothing here
 //! changes state or can fail.
+//!
+//! Every screen shows its keys on the bottom line. Meaning is always carried
+//! by words (MATCH, MISMATCH, ERROR ...); colour only repeats it, and is
+//! dropped entirely when `NO_COLOR` is set.
 
 use super::app::{App, ConfirmKind, Mode, PwStage};
 use crate::model::{ResultCode, Target};
 use crate::util::{fmt_time, fmt_time_opt, hex, human_size, sanitize};
-use crate::verify::{Level, Verdict};
+use crate::verify::{Headline, Level, Verdict};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
+
+/// Below this size the dashboard drops the target table and shows the
+/// verdict and what to do, which is what matters most.
+const COMPACT_WIDTH: u16 = 60;
+const COMPACT_HEIGHT: u16 = 20;
 
 fn level_style(level: Level) -> Style {
     match level {
@@ -28,45 +37,124 @@ fn level_fg(level: Level) -> Style {
     })
 }
 
+fn keys_style() -> Style {
+    Style::default().fg(Color::Gray)
+}
+
 /// Draw the whole interface.
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     if area.width < 30 || area.height < 8 {
-        // Too small for any layout: show the one thing that matters.
-        let text = match &app.headline {
-            Some(h) => h.title.to_owned(),
-            None => "BootWarden: enlarge the terminal".to_owned(),
-        };
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), area);
-        return;
-    }
-    match &app.mode {
-        Mode::Unlock { .. } => draw_unlock(f, app, area),
-        Mode::Dashboard => draw_dashboard(f, app, area),
-        Mode::Detail { target_id, scroll } => draw_detail(f, app, area, *target_id, *scroll),
-        Mode::Enroll { .. } => draw_enroll(f, app, area),
-        Mode::Confirm { kind, input } => {
-            draw_dashboard(f, app, area);
-            draw_confirm(f, area, kind, input);
-        }
-        Mode::Message {
-            title,
-            lines,
-            scroll,
-        } => {
-            let text: Vec<Line> = lines.iter().map(|l| Line::from(sanitize(l))).collect();
-            draw_scrolling(
-                f,
-                app,
-                area,
+        draw_tiny(f, app, area);
+    } else {
+        match &app.mode {
+            Mode::Unlock { .. } => draw_unlock(f, app, area),
+            Mode::Dashboard => draw_dashboard(f, app, area),
+            Mode::Detail { target_id, scroll } => draw_detail(f, app, area, *target_id, *scroll),
+            Mode::Enroll { .. } => draw_enroll(f, app, area),
+            Mode::Confirm {
+                kind,
+                input,
+                scroll,
+            } => draw_confirm(f, app, area, kind, input, *scroll),
+            Mode::Message {
                 title,
-                text,
-                *scroll,
-                "Up/Down scroll   Enter/Esc close",
-            );
+                lines,
+                scroll,
+            } => {
+                let text: Vec<Line> = lines.iter().map(|l| Line::from(sanitize(l))).collect();
+                draw_scrolling(
+                    f,
+                    app,
+                    area,
+                    title,
+                    text,
+                    *scroll,
+                    "Up/Down: scroll   Enter or Esc: close",
+                );
+            }
+            Mode::Help { scroll } => draw_help(f, app, area, *scroll),
         }
-        Mode::Help => draw_help(f, app, area),
     }
+    if app.no_color {
+        strip_colours(f);
+    }
+}
+
+/// Remove every colour from the frame. Highlighted cells (those that had a
+/// background colour) are shown in reverse video instead, so that the
+/// verdict banner and selected rows still stand out.
+fn strip_colours(f: &mut Frame) {
+    let area = f.area();
+    let buf = f.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            if cell.bg != Color::Reset {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+            cell.fg = Color::Reset;
+            cell.bg = Color::Reset;
+        }
+    }
+}
+
+/// Word-wrap `text` to `width` columns. Words longer than a line (digests,
+/// paths) are broken. Continuation lines start with `indent`; leading
+/// spaces of `text` are kept on its first line.
+pub(crate) fn wrap_text(text: &str, width: usize, indent: &str) -> Vec<String> {
+    let w = |s: &str| Line::raw(s).width();
+    if width <= indent.len() + 4 || w(text) <= width {
+        return vec![text.to_owned()];
+    }
+    let mut out = Vec::new();
+    let lead: String = text.chars().take_while(|c| *c == ' ').collect();
+    let mut current = lead.clone();
+    let mut buf = [0u8; 4];
+    for word in text[lead.len()..].split(' ') {
+        let sep = usize::from(!current.trim().is_empty());
+        if w(&current) + sep + w(word) <= width {
+            if sep == 1 {
+                current.push(' ');
+            }
+            current.push_str(word);
+            continue;
+        }
+        if !current.trim().is_empty() {
+            out.push(std::mem::take(&mut current));
+            current.push_str(indent);
+        }
+        for ch in word.chars() {
+            if w(&current) + w(ch.encode_utf8(&mut buf)) > width {
+                out.push(std::mem::take(&mut current));
+                current.push_str(indent);
+            }
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Wrap styled lines to `width`, keeping each line's style.
+fn wrap_lines(lines: Vec<Line>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let style = line.style;
+        let text = line.to_string();
+        if text.is_empty() {
+            out.push(Line::default());
+            continue;
+        }
+        out.extend(
+            wrap_text(&text, width, "    ")
+                .into_iter()
+                .map(|l| Line::styled(l, style)),
+        );
+    }
+    out
 }
 
 /// A binary built with the test seams only ever runs on simulated devices
@@ -79,6 +167,26 @@ const BUILD_NOTE: &str = "";
 
 fn title() -> String {
     format!(" BootWarden {}{BUILD_NOTE} ", env!("CARGO_PKG_VERSION"))
+}
+
+/// Smallest possible screen: the verdict word and how to leave.
+fn draw_tiny(f: &mut Frame, app: &App, area: Rect) {
+    let head = match (&app.running, &app.headline) {
+        (Some(r), _) => format!("{} ...", r.label),
+        (None, Some(h)) => h.title.to_owned(),
+        (None, None) => "BootWarden".to_owned(),
+    };
+    let width = usize::from(area.width);
+    let mut lines: Vec<Line> = wrap_text(&head, width, "")
+        .into_iter()
+        .map(|l| Line::styled(l, Style::default().add_modifier(Modifier::BOLD)))
+        .collect();
+    lines.extend(
+        wrap_text("Terminal too small. Enlarge it. q: quit", width, "")
+            .into_iter()
+            .map(Line::from),
+    );
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
@@ -107,9 +215,9 @@ fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
         ));
         lines.push(Line::default());
         lines.push(Line::from(
-            "If you have used BootWarden on this medium before, STOP. Your store has been deleted \
-             or moved, or this is the wrong path. Press Esc and find out why before trusting \
-             anything.",
+            "This is right for a first setup. If you have used BootWarden on this medium \
+             before, STOP: your store has been deleted or moved, or this is the wrong path. \
+             Press Esc and find out why before trusting anything.",
         ));
         if *backup_exists {
             lines.push(Line::styled(
@@ -122,7 +230,8 @@ fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
         }
         lines.push(Line::default());
         lines.push(Line::from(format!(
-            "New password: at least {} characters. There is no recovery if you forget it.",
+            "Choose a store password: at least {} characters, different from your disk \
+             passphrase. There is no recovery if you forget it.",
             crate::store::MIN_PASSWORD_CHARS
         )));
     } else {
@@ -140,16 +249,19 @@ fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
     };
     if let Some(r) = &app.running {
         lines.push(Line::styled(
-            format!("{} ...", r.label),
+            format!("{} ... (this takes a few seconds)", r.label),
             level_fg(Level::Warn),
         ));
     } else {
+        // The length of the password is not shown.
+        let typed = if input.is_empty() {
+            ""
+        } else {
+            "(typed, hidden) "
+        };
         lines.push(Line::from(vec![
             Span::raw(prompt),
-            Span::styled(
-                "*".repeat(input.chars().count()),
-                Style::default().fg(Color::Yellow),
-            ),
+            Span::styled(typed, Style::default().fg(Color::Yellow)),
             Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
         ]));
     }
@@ -157,32 +269,39 @@ fn draw_unlock(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::default());
         lines.push(Line::styled(sanitize(e), level_fg(Level::Bad)));
     }
+    let mut lines = wrap_lines(lines, usize::from(inner.width));
+    // Keep the key line visible at the bottom.
+    let room = usize::from(inner.height).saturating_sub(2);
+    lines.truncate(room);
+    lines.resize(room, Line::default());
     lines.push(Line::default());
     lines.push(Line::styled(
-        "Enter: continue   Esc: quit",
-        Style::default().fg(Color::DarkGray),
+        "Enter: continue   Backspace: delete   Ctrl-U: clear   Esc: quit",
+        keys_style(),
     ));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn banner(app: &App) -> (Level, String, String) {
+/// The banner: a title, what it means and what to do now.
+fn banner(app: &App) -> (Level, String, String, Vec<String>) {
     if let Some(r) = &app.running {
         let detail = match r.current {
             Some((idx, done, total)) => {
-                let name = r
-                    .order
-                    .get(idx)
-                    .and_then(|id| app.targets().iter().find(|t| t.id == *id))
-                    .map_or("", |t| t.name.as_str());
+                let item = r.items.get(idx).map_or("", String::as_str);
+                let of = if r.items.len() > 1 {
+                    format!(" ({} of {})", idx + 1, r.items.len())
+                } else {
+                    String::new()
+                };
                 if total > 0 {
                     format!(
-                        "{name}: {} of {} ({}%)",
+                        "{item}{of}: {} of {} ({}%)",
                         human_size(done),
                         human_size(total),
                         done.saturating_mul(100) / total
                     )
                 } else {
-                    name.to_owned()
+                    format!("{item}{of}")
                 }
             }
             None => String::new(),
@@ -191,20 +310,54 @@ fn banner(app: &App) -> (Level, String, String) {
             Level::Warn,
             format!("{} ...", r.label.to_uppercase()),
             detail,
+            vec!["Esc cancels.".to_owned()],
         );
     }
     match &app.headline {
-        Some(h) => (h.level, h.title.to_owned(), h.text.clone()),
+        Some(Headline {
+            level,
+            title,
+            text,
+            advice,
+            ..
+        }) => (*level, (*title).to_owned(), text.clone(), advice.clone()),
         None => (
             Level::Warn,
             "NOT VERIFIED YET".to_owned(),
             if app.targets().is_empty() {
-                "No targets are enrolled. Press e to choose what to protect.".to_owned()
+                "No targets are enrolled, so nothing can be checked.".to_owned()
+            } else {
+                "Nothing has been verified in this session.".to_owned()
+            },
+            vec![if app.targets().is_empty() {
+                "Press e to choose what to protect.".to_owned()
             } else {
                 "Press v to verify all targets.".to_owned()
-            },
+            }],
         ),
     }
+}
+
+/// The banner as wrapped lines for `width` columns, and its style.
+fn banner_lines(app: &App, width: usize) -> (Style, Vec<Line<'static>>) {
+    let (level, head, text, advice) = banner(app);
+    let style = level_style(level);
+    let mut lines = vec![Line::from(format!("  {head}  ")).centered()];
+    let w = width.saturating_sub(2).max(10);
+    for l in wrap_text(&sanitize(&text), w, "") {
+        lines.push(Line::from(format!(" {l}")));
+    }
+    let (first, rest) = if advice.len() > 1 {
+        ("- ", "  ")
+    } else {
+        ("", "")
+    };
+    for a in &advice {
+        for l in wrap_text(&format!("{first}{}", sanitize(a)), w, rest) {
+            lines.push(Line::from(format!(" {l}")));
+        }
+    }
+    (style, lines)
 }
 
 fn target_status(app: &App, t: &Target) -> (String, Style) {
@@ -214,7 +367,7 @@ fn target_status(app: &App, t: &Target) -> (String, Style) {
         && !app.reports.contains_key(&t.id)
     {
         let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
-        return (format!("MEASURING {pct}%"), level_fg(Level::Warn));
+        return (format!("measuring {pct}%"), level_fg(Level::Warn));
     }
     match app.reports.get(&t.id).map(|r| &r.verdict) {
         Some(Verdict::Match) => (
@@ -255,7 +408,26 @@ fn target_detail(app: &App, t: &Target) -> String {
     }
 }
 
+const DASHBOARD_KEYS: &str =
+    "v: verify  Enter: details  a: accept  e: enroll  d: remove  ?: help  q: quit";
+const RUNNING_KEYS: &str = "Esc: cancel   q: cancel and quit";
+
 fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
+    if area.width < COMPACT_WIDTH || area.height < COMPACT_HEIGHT {
+        draw_compact_dashboard(f, app, area);
+        return;
+    }
+    let (style, banner) = banner_lines(app, usize::from(area.width));
+    let roomy = area.height >= 30;
+    let info_height: u16 = if roomy { 4 } else { 3 };
+    let status_height: u16 = if roomy { 2 } else { 1 };
+    // The table keeps room for its header and a few rows; the banner gets
+    // the rest, up to what it needs.
+    let fixed = 1 + info_height + status_height + 1;
+    let table_min = (app.targets().len() as u16 + 3).clamp(4, 8);
+    let banner_height = (banner.len() as u16 + 1)
+        .min(area.height.saturating_sub(fixed + table_min))
+        .max(3);
     let [
         top,
         banner_area,
@@ -265,10 +437,10 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
         keys_area,
     ] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(5),
-        Constraint::Length(4),
+        Constraint::Length(banner_height),
+        Constraint::Length(info_height),
         Constraint::Min(3),
-        Constraint::Length(2),
+        Constraint::Length(status_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -278,96 +450,128 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
             .style(Style::default().add_modifier(Modifier::REVERSED)),
         top,
     );
-
-    let (level, head, text) = banner(app);
-    let style = level_style(level);
-    let banner_lines = vec![
-        Line::default(),
-        Line::styled(format!("  {head}  "), style.add_modifier(Modifier::BOLD)).centered(),
-        Line::from(sanitize(&text)).centered(),
-    ];
-    f.render_widget(
-        Paragraph::new(banner_lines)
-            .style(style)
-            .wrap(Wrap { trim: true }),
-        banner_area,
-    );
+    let mut shown = vec![Line::default()];
+    shown.extend(banner);
+    f.render_widget(Paragraph::new(shown).style(style), banner_area);
 
     let info: Vec<Line> = match &app.session {
-        Some(s) => s
-            .data
-            .freshness_lines()
-            .into_iter()
-            .map(Line::from)
-            .chain(std::iter::once(Line::styled(
-                "Lower or older than you remember? The store may have been replaced with an old copy.",
-                Style::default().fg(Color::DarkGray),
-            )))
-            .collect(),
+        Some(s) => {
+            let mut v: Vec<Line> = s
+                .data
+                .freshness_lines()
+                .into_iter()
+                .map(Line::from)
+                .collect();
+            if roomy {
+                v.push(Line::styled(
+                    "Lower or older than you remember? The store may be an old copy.",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            v
+        }
         None => Vec::new(),
     };
     f.render_widget(Paragraph::new(info), info_area);
 
+    let wide = area.width >= 110;
     let rows: Vec<Row> = app
         .targets()
         .iter()
         .map(|t| {
             let (status, style) = target_status(app, t);
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(t.name.clone()),
                 Cell::from(t.kind.name()),
                 Cell::from(status).style(style),
-                Cell::from(fmt_time(t.baseline_accepted_at)),
-                Cell::from(target_detail(app, t)),
-            ])
+            ];
+            if wide {
+                cells.push(Cell::from(fmt_time(t.baseline_accepted_at)));
+            }
+            cells.push(Cell::from(target_detail(app, t)));
+            Row::new(cells)
         })
         .collect();
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(22),
-            Constraint::Length(11),
-            Constraint::Length(14),
-            Constraint::Length(23),
-            Constraint::Min(10),
-        ],
-    )
-    .header(
-        Row::new(vec![
-            "TARGET",
-            "KIND",
-            "RESULT",
-            "BASELINE ACCEPTED",
-            "DETAIL",
-        ])
-        .style(Style::default().fg(Color::Cyan)),
-    )
-    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-    .highlight_symbol("> ")
-    .block(Block::bordered().title(" Targets "));
+    let name_width = app
+        .targets()
+        .iter()
+        .map(|t| t.name.len() as u16)
+        .max()
+        .unwrap_or(6)
+        .clamp(6, 22);
+    let mut widths = vec![
+        Constraint::Length(name_width),
+        Constraint::Length(11),
+        Constraint::Length(13),
+    ];
+    let mut header = vec!["TARGET", "KIND", "RESULT"];
+    if wide {
+        widths.push(Constraint::Length(23));
+        header.push("BASELINE ACCEPTED");
+    }
+    widths.push(Constraint::Min(10));
+    header.push("DETAIL");
+    let table = Table::new(rows, widths)
+        .header(Row::new(header).style(Style::default().fg(Color::Cyan)))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("> ")
+        .block(Block::bordered().title(" Targets "));
     let mut state = TableState::default();
     if !app.targets().is_empty() {
         state.select(Some(app.selected.min(app.targets().len() - 1)));
     }
     f.render_stateful_widget(table, table_area, &mut state);
 
+    let status: Vec<Line> = wrap_text(&sanitize(&app.status), usize::from(area.width), "")
+        .into_iter()
+        .map(Line::from)
+        .collect();
     f.render_widget(
-        Paragraph::new(sanitize(&app.status))
-            .style(level_fg(app.status_level))
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(status).style(level_fg(app.status_level)),
         status_area,
     );
     let keys = if app.running.is_some() {
-        "Esc: cancel   q: cancel and quit"
+        RUNNING_KEYS
     } else {
-        "v: verify   Enter: details   e: enroll   a: accept new baseline   d: remove   ?: help   q: quit"
+        DASHBOARD_KEYS
     };
-    f.render_widget(
-        Paragraph::new(keys).style(Style::default().fg(Color::DarkGray)),
-        keys_area,
-    );
+    f.render_widget(Paragraph::new(keys).style(keys_style()), keys_area);
 }
 
+/// The dashboard on a small terminal: the verdict, what to do and one line
+/// per target, with the keys always on the last line.
+fn draw_compact_dashboard(f: &mut Frame, app: &App, area: Rect) {
+    let [body, keys_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let width = usize::from(area.width);
+    let (style, banner) = banner_lines(app, width);
+    let mut lines: Vec<Line> = banner
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| if i == 0 { l.style(style) } else { l })
+        .collect();
+    lines.push(Line::default());
+    for t in app.targets() {
+        let (status, s) = target_status(app, t);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{status:<11}"), s),
+            Span::raw(format!(" {}", t.name)),
+        ]));
+    }
+    lines.push(Line::styled(
+        "Enlarge the terminal (60x20 or more) for details.",
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(Paragraph::new(wrap_lines(lines, width)), body);
+    let keys = if app.running.is_some() {
+        "Esc: cancel  q: quit"
+    } else {
+        "v: verify  Enter: details  ?: help  q: quit"
+    };
+    f.render_widget(Paragraph::new(keys).style(keys_style()), keys_area);
+}
+
+/// A bordered, scrollable text view with a key line under it.
 fn draw_scrolling(
     f: &mut Frame,
     app: &App,
@@ -380,54 +584,25 @@ fn draw_scrolling(
     let [body, keys_area] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let block = Block::bordered().title(format!(" {} ", sanitize(title)));
-    let visible = usize::from(block.inner(body).height);
+    let visible = usize::from(block.inner(body).height).max(1);
     // Wrap before scrolling so that long lines (digests, paths) are shown in
     // full and the scroll position counts what is really on screen.
     let lines = wrap_lines(lines, usize::from(block.inner(body).width));
-    let max_scroll = lines.len().saturating_sub(visible.max(1));
+    let max_scroll = lines.len().saturating_sub(visible);
     app.scroll_limit.set(max_scroll);
     let scroll = scroll.min(max_scroll);
-    let shown: Vec<Line> = lines
-        .into_iter()
-        .skip(scroll)
-        .take(visible.max(1))
-        .collect();
+    let block = if max_scroll > scroll {
+        block.title_bottom(" more below: Down/PgDn ")
+    } else {
+        block
+    };
+    let shown: Vec<Line> = lines.into_iter().skip(scroll).take(visible).collect();
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(shown).block(block), body);
     f.render_widget(
-        Paragraph::new(keys.to_owned()).style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(keys.to_owned()).style(keys_style()),
         keys_area,
     );
-}
-
-/// Hard-wrap lines to `width` terminal columns, keeping each line's style.
-/// Continuation lines are indented by four columns.
-fn wrap_lines(lines: Vec<Line>, width: usize) -> Vec<Line<'static>> {
-    const INDENT: &str = "    ";
-    let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
-        let style = line.style;
-        let text = line.to_string();
-        if width < 2 * INDENT.len() || Line::raw(text.as_str()).width() <= width {
-            out.push(Line::styled(text, style));
-            continue;
-        }
-        let mut current = String::new();
-        let mut used = 0usize;
-        let mut buf = [0u8; 4];
-        for ch in text.chars() {
-            let w = Line::raw(&*ch.encode_utf8(&mut buf)).width();
-            if used + w > width {
-                out.push(Line::styled(std::mem::take(&mut current), style));
-                current.push_str(INDENT);
-                used = INDENT.len();
-            }
-            current.push(ch);
-            used += w;
-        }
-        out.push(Line::styled(current, style));
-    }
-    out
 }
 
 fn draw_detail(f: &mut Frame, app: &App, area: Rect, target_id: u32, scroll: usize) {
@@ -435,7 +610,64 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, target_id: u32, scroll: usi
         draw_dashboard(f, app, area);
         return;
     };
-    let mut lines: Vec<Line> = vec![
+    let mut lines: Vec<Line> = Vec::new();
+    match app.reports.get(&t.id) {
+        None => lines.push(Line::from(
+            "Not checked in this session. Go back (Esc) and press v to verify.",
+        )),
+        Some(r) => {
+            match &r.verdict {
+                Verdict::Match => lines.push(Line::styled(
+                    "MATCH: measured completely, equal to the baseline.",
+                    level_fg(Level::Good),
+                )),
+                Verdict::Error { message, .. } => {
+                    lines.push(Line::styled(
+                        "ERROR: this target could NOT be measured. Nothing is known about it.",
+                        level_fg(Level::Bad),
+                    ));
+                    lines.push(Line::from(sanitize(message)));
+                }
+                Verdict::Mismatch(d) => {
+                    lines.push(Line::styled(
+                        format!("MISMATCH: {}", d.summary()),
+                        level_fg(Level::Bad),
+                    ));
+                    lines.push(Line::from(format!(
+                        "A {} target changes when {}. If you did not make these changes \
+                         yourself, do NOT type your disk passphrase on this machine.",
+                        t.kind.name(),
+                        t.kind.legitimate_changes()
+                    )));
+                    lines.push(Line::default());
+                    // Diff lines are already escaped by their producers.
+                    lines.extend(d.lines(true).into_iter().map(Line::from));
+                    lines.push(Line::default());
+                    lines.push(Line::from(
+                        "Press a to store this state as the new baseline (you will be asked to \
+                         confirm).",
+                    ));
+                }
+            }
+            for u in &r.untrusted {
+                lines.push(Line::styled(
+                    format!("NOT TRUSTWORTHY: {}", sanitize(u)),
+                    level_fg(Level::Bad),
+                ));
+            }
+            for w in &r.warnings {
+                lines.push(Line::styled(
+                    format!("note: {}", sanitize(w)),
+                    level_fg(Level::Warn),
+                ));
+            }
+            if let Some(d) = &r.device {
+                lines.push(Line::from(format!("Measured device:   {}", sanitize(d))));
+            }
+        }
+    }
+    lines.push(Line::default());
+    lines.extend([
         Line::from(format!("Kind:              {}", t.kind.name())),
         Line::from(format!("Device at enroll:  {}", sanitize(&t.description))),
         Line::from(format!("Identified by:     {}", t.locator.describe())),
@@ -453,55 +685,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, target_id: u32, scroll: usi
             t.verify_count,
             fmt_time_opt(t.last_match_at)
         )),
-        Line::default(),
-    ];
-    match app.reports.get(&t.id) {
-        None => lines.push(Line::from(
-            "Not checked in this session. Go back and press v to verify.",
-        )),
-        Some(r) => {
-            if let Some(d) = &r.device {
-                lines.push(Line::from(format!("Measured device:   {}", sanitize(d))));
-            }
-            for u in &r.untrusted {
-                lines.push(Line::styled(
-                    format!("NOT TRUSTWORTHY: {}", sanitize(u)),
-                    level_fg(Level::Bad),
-                ));
-            }
-            for w in &r.warnings {
-                lines.push(Line::styled(
-                    format!("note: {}", sanitize(w)),
-                    level_fg(Level::Warn),
-                ));
-            }
-            match &r.verdict {
-                Verdict::Match => lines.push(Line::styled(
-                    "MATCH: measured completely, equal to the baseline.",
-                    level_fg(Level::Good),
-                )),
-                Verdict::Error { message, .. } => {
-                    lines.push(Line::styled(
-                        "ERROR: this target could NOT be measured. Treat it as unverified.",
-                        level_fg(Level::Bad),
-                    ));
-                    lines.push(Line::from(sanitize(message)));
-                }
-                Verdict::Mismatch(d) => {
-                    lines.push(Line::styled(
-                        format!("MISMATCH: {}", d.summary()),
-                        level_fg(Level::Bad),
-                    ));
-                    lines.push(Line::from(
-                        "If you did not make these changes yourself, do not unlock the disk on this machine.",
-                    ));
-                    lines.push(Line::default());
-                    // Diff lines are already escaped by their producers.
-                    lines.extend(d.lines(true).into_iter().map(Line::from));
-                }
-            }
-        }
-    }
+    ]);
     draw_scrolling(
         f,
         app,
@@ -509,7 +693,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, target_id: u32, scroll: usi
         &format!("Target '{}'", t.name),
         lines,
         scroll,
-        "Up/Down/PgUp/PgDn/Home/End: scroll   a: accept new baseline   Esc: back",
+        "Up/Down/PgUp/PgDn: scroll   a: accept new baseline   Esc: back",
     );
 }
 
@@ -522,9 +706,19 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
     else {
         return;
     };
+    let width = usize::from(area.width);
+    let status: Vec<Line> = if rows.is_empty() {
+        vec![Line::from("No devices found that could be enrolled.")]
+    } else {
+        wrap_text(&sanitize(&app.status), width, "")
+            .into_iter()
+            .map(Line::from)
+            .collect()
+    };
+    let status_height = (status.len() as u16).clamp(1, 4);
     let [body, status_area, keys_area] = Layout::vertical([
         Constraint::Min(3),
-        Constraint::Length(2),
+        Constraint::Length(status_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -533,7 +727,7 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
         .zip(checked.iter())
         .map(|(r, c)| {
             let mark = if r.already_enrolled {
-                "[enrolled]"
+                "enrolled"
             } else if *c {
                 "[x]"
             } else {
@@ -551,10 +745,10 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(
         table_rows,
         [
-            Constraint::Length(10),
+            Constraint::Length(8),
             Constraint::Length(1),
             Constraint::Length(11),
-            Constraint::Percentage(40),
+            Constraint::Percentage(35),
             Constraint::Min(10),
         ],
     )
@@ -563,49 +757,43 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
             .style(Style::default().fg(Color::Cyan)),
     )
     .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+    .highlight_symbol("> ")
     .block(Block::bordered().title(" Enroll: choose what to protect (* = recommended) "));
     let mut state = TableState::default();
     if !rows.is_empty() {
         state.select(Some((*selected).min(rows.len() - 1)));
     }
     f.render_stateful_widget(table, body, &mut state);
-    let status = if rows.is_empty() {
-        "No devices found that could be enrolled.".to_owned()
-    } else {
-        sanitize(&app.status)
-    };
+    f.render_widget(Paragraph::new(status), status_area);
     f.render_widget(
-        Paragraph::new(status).wrap(Wrap { trim: true }),
-        status_area,
-    );
-    f.render_widget(
-        Paragraph::new(
-            "Space: select   r: select recommended   Enter: measure and enroll   Esc: back",
-        )
-        .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new("Space: select  r: select recommended  Enter: enroll selected  Esc: back")
+            .style(keys_style()),
         keys_area,
     );
 }
 
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(area.width);
-    let h = height.min(area.height);
-    Rect {
-        x: area.x + (area.width - w) / 2,
-        y: area.y + (area.height - h) / 2,
-        width: w,
-        height: h,
-    }
-}
-
-fn draw_confirm(f: &mut Frame, area: Rect, kind: &ConfirmKind, input: &str) {
+/// A full-screen confirmation: what will change (scrollable), then the
+/// prompt, which is always visible.
+fn draw_confirm(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    kind: &ConfirmKind,
+    input: &str,
+    scroll: usize,
+) {
     let mut lines: Vec<Line> = Vec::new();
     let title = match kind {
         ConfirmKind::Remove { name } => {
             lines.push(Line::from(format!(
-                "Remove target '{name}' and its baseline? It will no longer be checked."
+                "Remove target '{name}' and its baseline?"
             )));
-            " Remove target "
+            lines.push(Line::styled(
+                "It will no longer be checked. To protect it again you would have to enroll it \
+                 again, at a moment when you trust the machine.",
+                level_fg(Level::Bad),
+            ));
+            "Remove target"
         }
         ConfirmKind::Accept { candidate } => {
             lines.push(Line::from(format!(
@@ -613,7 +801,8 @@ fn draw_confirm(f: &mut Frame, area: Rect, kind: &ConfirmKind, input: &str) {
                 candidate.target
             )));
             lines.push(Line::styled(
-                "Everything listed below will be trusted from now on. Only do this for changes you made yourself.",
+                "Every change listed below will be trusted from now on. Only do this for \
+                 changes you made yourself (kernel or boot loader update).",
                 level_fg(Level::Bad),
             ));
             for u in &candidate.untrusted {
@@ -622,76 +811,111 @@ fn draw_confirm(f: &mut Frame, area: Rect, kind: &ConfirmKind, input: &str) {
                     level_fg(Level::Bad),
                 ));
             }
+            for w in &candidate.warnings {
+                lines.push(Line::styled(
+                    format!("note: {}", sanitize(w)),
+                    level_fg(Level::Warn),
+                ));
+            }
             if let Some(d) = &candidate.diff {
                 lines.push(Line::default());
                 lines.push(Line::from(format!("Changes: {}", d.summary())));
-                let all = d.lines(false);
-                let room = usize::from(area.height).saturating_sub(14).max(3);
-                for l in all.iter().take(room) {
-                    lines.push(Line::from(l.clone()));
-                }
-                if all.len() > room {
-                    lines.push(Line::from(format!(
-                        "... and {} more. Press Esc and open the target's details to read them all.",
-                        all.len() - room
-                    )));
-                }
+                lines.extend(d.lines(true).into_iter().map(Line::from));
             }
-            lines.push(Line::from(format!(
-                "New digest: {}",
-                hex(&candidate.measurement.digest())
-            )));
-            " Accept new baseline "
+            "Accept new baseline"
         }
     };
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::raw(format!(
-            "Type {} and press Enter to confirm, Esc to cancel: ",
-            kind.word()
-        )),
-        Span::styled(input.to_owned(), Style::default().fg(Color::Yellow)),
-    ]));
-    let popup = centered(
-        area,
-        area.width.saturating_sub(4),
-        (lines.len() as u16)
-            .saturating_add(4)
-            .min(area.height.saturating_sub(2)),
-    );
-    f.render_widget(Clear, popup);
+    let [body, prompt_area, keys_area] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let block = Block::bordered()
+        .title(format!(" {title} "))
+        .border_style(level_fg(Level::Bad));
+    let inner = block.inner(body);
+    let visible = usize::from(inner.height).max(1);
+    let lines = wrap_lines(lines, usize::from(inner.width));
+    let max_scroll = lines.len().saturating_sub(visible);
+    app.scroll_limit.set(max_scroll);
+    let scroll = scroll.min(max_scroll);
+    let block = if max_scroll > scroll {
+        block.title_bottom(" more below: Down/PgDn ")
+    } else {
+        block
+    };
+    let shown: Vec<Line> = lines.into_iter().skip(scroll).take(visible).collect();
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(shown).block(block), body);
     f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::bordered()
-                .title(title)
-                .border_style(level_fg(Level::Bad)),
-        ),
-        popup,
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("Type {} and press Enter to confirm: ", kind.word()),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(input.to_owned(), Style::default().fg(Color::Yellow)),
+            Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
+        ])),
+        prompt_area,
+    );
+    f.render_widget(
+        Paragraph::new("Esc: cancel, nothing changes   Up/Down/PgUp/PgDn: scroll")
+            .style(keys_style()),
+        keys_area,
     );
 }
 
-fn draw_help(f: &mut Frame, app: &App, area: Rect) {
-    let text = [
-        "BootWarden compares the unencrypted boot material of the internal disk with a",
-        "baseline you recorded earlier. Run it from the live USB before every boot.",
-        "",
-        "MATCH          every target was measured completely and equals its baseline.",
-        "MISMATCH       something differs. If you did not change it yourself (kernel or",
-        "               bootloader update), assume tampering: do not type your disk",
-        "               passphrase on this machine.",
-        "NOT VERIFIED   a target could not be measured (missing, unreadable, ambiguous).",
-        "               This is a failure, not a pass.",
-        "",
-        "v      verify all targets (never changes a baseline)",
-        "Enter  details of the selected target, including every changed file",
-        "e      enroll new targets",
-        "a      measure the selected target and, after confirmation, store the result",
-        "       as its new baseline",
-        "d      remove the selected target",
-        "q      quit        Ctrl-C  quit from anywhere",
-        "",
-        "Press any key to close this help.",
-    ];
-    let lines: Vec<Line> = text.iter().map(|l| Line::from(*l)).collect();
-    draw_scrolling(f, app, area, "Help", lines, 0, "any key: close");
+const HELP: &[&str] = &[
+    "BootWarden compares the unencrypted boot material of the internal disk with a baseline \
+     you recorded earlier. Run it from the live USB before every boot of the internal disk.",
+    "",
+    "RESULTS",
+    "MATCH: every target was measured completely and equals its baseline. You can boot the \
+     internal disk.",
+    "MISMATCH: something differs. Do NOT type your disk passphrase. If you made the change \
+     yourself (kernel or boot loader update), review it (Enter) and accept it (a). Otherwise \
+     assume the machine was tampered with.",
+    "NOT VERIFIED: a target could not be measured (disk missing, unreadable, ambiguous, \
+     interrupted). Nothing is known about it. This is a failure, not a pass.",
+    "MATCH, BUT NOT TRUSTWORTHY: the measurements match, but a filesystem of the disk under \
+     test is mounted, so this system may be running from it. Unmount it or boot the live \
+     USB, then verify again.",
+    "Only MATCH means go ahead.",
+    "",
+    "KEYS",
+    "v       verify all targets (never changes a baseline)",
+    "Up/Down select a target",
+    "Enter   details of the selected target, including every changed file",
+    "a       measure the selected target and, after you type ACCEPT, store the result as its \
+     new baseline",
+    "e       enroll new targets",
+    "d       remove the selected target (you type REMOVE to confirm)",
+    "?       this help",
+    "q, Esc  quit (or go back); Ctrl-C quits from anywhere",
+    "",
+    "On the command line, `bootwarden accept --changed` accepts every changed target at once, \
+     after the same review.",
+];
+
+fn draw_help(f: &mut Frame, app: &App, area: Rect, scroll: usize) {
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|l| {
+            if !l.is_empty() && l.chars().all(|c| c.is_ascii_uppercase()) {
+                Line::styled(*l, Style::default().add_modifier(Modifier::BOLD))
+            } else {
+                Line::from(*l)
+            }
+        })
+        .collect();
+    draw_scrolling(
+        f,
+        app,
+        area,
+        "Help",
+        lines,
+        scroll,
+        "Up/Down: scroll   any other key: close",
+    );
 }

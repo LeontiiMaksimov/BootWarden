@@ -134,6 +134,7 @@ pub fn run(ctx: &Context) -> Result<i32> {
         Arc::clone(&job_cancel),
         &ctx.sys,
     );
+    app.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
 
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -168,6 +169,7 @@ pub fn run(ctx: &Context) -> Result<i32> {
             label: "Unlocking (deriving key)".to_owned(),
             current: None,
             order: Vec::new(),
+            items: Vec::new(),
         });
         spawner.spawn(Job::Unlock(pw));
     }
@@ -182,6 +184,16 @@ pub fn run(ctx: &Context) -> Result<i32> {
     let _ = std::panic::take_hook();
     result?;
 
+    // The screen is gone; leave the verdict of the session in the terminal.
+    if let (Some(h), Some(_)) = (&app.exit_headline, &app.headline) {
+        crate::cli::print_headline(h);
+        if app.record_failed {
+            crate::util::err_line(format_args!(
+                "The result could not be recorded in the store, so this run does not count as a \
+                 MATCH."
+            ));
+        }
+    }
     Ok(app.exit_code())
 }
 
