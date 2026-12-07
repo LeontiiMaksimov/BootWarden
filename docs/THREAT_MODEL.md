@@ -227,7 +227,8 @@ below that.
   checks and overflow checks, and limits every size it reads, but it has
   not been audited or fuzzed.
 - **Helper programs.** `lsblk`, `blkid` and `blockdev` are run from the
-  live system's `PATH`. They are part of the trusted live system.
+  absolute directories of the live system's `PATH` (relative entries such
+  as `.` are ignored). They are part of the trusted live system.
 
 ### Detection is not prevention
 

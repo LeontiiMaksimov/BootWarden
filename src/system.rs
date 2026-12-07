@@ -82,13 +82,28 @@ pub const EFIVARS_DIR: &str = "/sys/firmware/efi/efivars";
 /// Where external tools are looked up when the environment has no `PATH`.
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// The search path for external tools: the absolute directories of `raw`
+/// (the caller's `PATH`), or [`DEFAULT_PATH`] if there are none. Relative
+/// entries (`.`, an empty entry, `bin`) would make a root process run a
+/// program found in whatever directory it was started from.
+fn search_path(raw: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let absolute: Vec<PathBuf> = raw
+        .iter()
+        .flat_map(std::env::split_paths)
+        .filter(|p| p.is_absolute())
+        .collect();
+    if absolute.is_empty() {
+        return DEFAULT_PATH.into();
+    }
+    std::env::join_paths(absolute).unwrap_or_else(|_| DEFAULT_PATH.into())
+}
+
 /// A command for an external tool (`lsblk`, `blkid`, `blockdev`) with a
-/// minimal environment: the caller's `PATH` (or a standard one), the C
-/// locale for parseable output, and no standard input.
+/// minimal environment: the absolute directories of the caller's `PATH`
+/// (or a standard one), the C locale for parseable output, and no
+/// standard input.
 pub(crate) fn tool(program: &str) -> Command {
-    let path = std::env::var_os("PATH")
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| DEFAULT_PATH.into());
+    let path = search_path(std::env::var_os("PATH"));
     let mut cmd = Command::new(program);
     cmd.env_clear()
         .env("PATH", path)
@@ -427,6 +442,17 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_are_searched_only_in_absolute_directories() {
+        let sp = |s: Option<&str>| search_path(s.map(Into::into));
+        assert_eq!(sp(None), DEFAULT_PATH);
+        assert_eq!(sp(Some("")), DEFAULT_PATH);
+        assert_eq!(sp(Some(".")), DEFAULT_PATH);
+        assert_eq!(sp(Some("::bin:.")), DEFAULT_PATH);
+        assert_eq!(sp(Some(":/usr/bin:.:/sbin:")), "/usr/bin:/sbin");
+        assert_eq!(sp(Some("/opt/x/bin")), "/opt/x/bin");
+    }
 
     #[test]
     fn device_number_check() {
