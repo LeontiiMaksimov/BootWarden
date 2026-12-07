@@ -82,6 +82,47 @@ old store was not authenticated, so its contents cannot be trusted.
 - Tests: unit tests, end-to-end tests of the command line against
   simulated devices, an optional root-only test with a real loop device.
 
+### Usability
+
+- **Fixed: Ctrl-C at an `ACCEPT` or `REMOVE` prompt was swallowed**, and
+  the next line typed became the answer. It now cancels at once and
+  nothing is changed.
+- **Fixed: the live USB could be recommended for enrollment** when it was
+  not reported as removable (for example a loop device or some USB
+  adapters). Disks with mounted filesystems are no longer recommended, and
+  `devices` says why.
+- **Fixed: `MATCH, BUT NOT TRUSTWORTHY` was recorded as `MATCH`** in the
+  "Last verification" line shown at the next unlock. It is recorded as
+  `NOT VERIFIED`; the log keeps the title that was shown.
+- Fixed: in the interactive interface the accept dialog could push the
+  confirmation prompt off an 80x24 screen; Ctrl-U in the password field
+  typed a `u`; an empty `BOOTWARDEN_STORE` gave a confusing error.
+- Every result ends with what to do now, worded the same on the command
+  line, in the interactive interface and in the README; a mismatch also
+  says what legitimately causes that kind of change.
+- Differences are readable by default (human sizes, no digests);
+  `diff`, `accept` and `verify --full` add SHA-256 digests.
+- `accept` takes several targets or `--changed`, with one review and one
+  confirmation; nothing is stored if any of them cannot be measured.
+- Suggested target names are `disk-head`, `backup-gpt`, `luks-header`
+  instead of device names; a mistyped name gets "Did you mean ...?".
+- `devices` ends with the exact next command; `init` and `enroll` say
+  what to do next.
+- Error messages give the cause and the next step: not root, no store,
+  store is a directory, store in use, no terminal, not enough memory for
+  Argon2 (with `--kdf-memory-mib`), missing util-linux programs, unknown
+  or ambiguous devices, a partition given instead of a disk, a device
+  already enrolled, a target mounted read-write.
+- `--help` of every command has examples; the top level lists results,
+  exit codes and the three routines. Plurals are correct.
+- Interactive interface: key hints on every screen, a help overlay (`?`),
+  progress for enrollment and acceptance, full-screen confirmations,
+  password length hidden, a compact layout below 60x20, `NO_COLOR`
+  support, and the verdict printed on the terminal on exit.
+- README rewritten as the one document a new user needs: limitations
+  first, static build, live USB and store placement, quick start, results,
+  update routine, troubleshooting, reference, field card.
+
 ### Changed
 
 - Split into a library and a thin binary; `unsafe` code is forbidden;

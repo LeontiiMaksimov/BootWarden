@@ -291,8 +291,32 @@ Overall result:
 | all match, but an untrusted-environment reason exists | `MATCH, BUT NOT TRUSTWORTHY` | 3 (0 with `--allow-untrusted-env`) |
 | all match | `MATCH` | 0 |
 
+Two of these rules are strict on purpose, and were kept after looking at
+them from the user's side:
+
+- **Naming targets never gives exit code 0.** `verify boot` checks one
+  target; the machine is not verified until every target was checked. If
+  a partial run could exit 0, a script or a hurried user could take it
+  for the boot decision. Checking one target on its own is what `diff` is
+  for (exit 0 when it equals its baseline). The message names the
+  number of targets not checked and says to run `verify` without names.
+- **A mounted filesystem anywhere on the disk under test makes a match
+  untrustworthy.** On the intended setup (booted from the live USB)
+  nothing on the internal disk is mounted, so the rule costs nothing.
+  When something is mounted, either the program runs from that disk
+  (then a compromised system can falsify every read) or the live system
+  mounted it, and BootWarden cannot tell which. The message lists the
+  mount points and says to unmount them or boot the live USB.
+  `--allow-untrusted-env` exists for trying things out from the installed
+  system; it changes the exit code only, never the message.
+
 After the run the store is updated with the verification counter, the
-time and the per-target results (not with any baseline). If that write
+time and the per-target results (not with any baseline). The overall
+result is stored as `MATCH`, `MISMATCH` or `NOT VERIFIED`; a partial
+match and an untrustworthy match are both stored as `NOT VERIFIED`,
+because neither verified the machine. The event log entry carries the
+title that was shown, for example `#12 PARTIAL MATCH (counts as NOT
+VERIFIED): 1 match, 0 mismatch, 0 error, 4 not checked`. If that write
 fails, `verify` exits with 3 even on a match, because an unrecorded run
 weakens rollback detection; `--no-record` turns recording off for
 read-only media. If standard output cannot be written, exit code 0 is
@@ -304,7 +328,16 @@ exits with 130.
 
 `accept` and `enroll` measure first and store exactly the measurement that
 was shown to the user for confirmation; there is no second measurement
-between review and storing.
+between review and storing. `accept` with several targets (or
+`--changed`) measures all of them first; if any cannot be measured,
+nothing is stored. One confirmation covers the targets listed.
+
+Every result is shown with one sentence on what it means and a short
+list of what to do (`Report::headline_for`, worded for the interface in
+use). For a mismatch it also says what legitimately changes each kind of
+target that differs (`TargetKind::legitimate_changes`), so that the user
+can tell, for example, that a kernel update never changes the MBR boot
+code.
 
 ## 6. The store (`store.rs`, `model.rs`, `codec.rs`)
 
@@ -431,7 +464,20 @@ standard output, diagnostics to standard error. All text derived from the
 disk under test is escaped.
 
 The password is read from the terminal without echo, or from the first
-line of a file or of an inherited file descriptor.
+line of a file or of an inherited file descriptor. Password and
+confirmation prompts switch the terminal's line discipline off and read
+key by key, so Ctrl-C cancels at once (exit code 130) instead of being
+swallowed by a blocked read.
+
+What is recommended for enrollment (`ops::candidates`): on each whole
+disk, the disk head and backup GPT, a BIOS boot partition (raw), an EFI
+system partition or extended boot loader partition (files), a small
+filesystem that is probably `/boot` (files) and each LUKS header.
+Nothing is recommended on a disk that is removable or USB-attached (the
+live USB), or that has any mounted filesystem (the system runs from it,
+or it was mounted by mistake and a baseline taken now could not be
+trusted). Such devices are still listed and can be enrolled by name.
+`enroll --recommended` on such a disk explains why it refuses.
 
 ### 7.2 Interactive interface (`tui/`)
 
@@ -443,7 +489,14 @@ terminal and runs jobs (unlocking, measuring, saving) on a worker thread.
 - The terminal is restored on normal exit, on errors, on panics (panic
   hook) and on signals.
 - Accepting a baseline and removing a target require typing a word
-  (`ACCEPT`, `REMOVE`) after the differences were shown.
+  (`ACCEPT`, `REMOVE`) after the differences were shown. The
+  confirmation screen is full size: the differences scroll, the prompt
+  stays visible.
+- Below 60x20 the dashboard shows only the verdict, what to do and one
+  line per target; below 30x8 only the verdict word.
+- `NO_COLOR` drops all colours (highlights become reverse video). Meaning
+  is never carried by colour alone.
+- When the interface closes, the last verdict is printed on the terminal.
 - Creating a store requires typing the new password twice, even when a
   password file was given.
 - A terminal that hangs up ends the session. The event reader of the
