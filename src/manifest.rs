@@ -30,6 +30,12 @@ pub const ZERO_DIGEST: Digest = [0u8; 32];
 /// memory.
 pub const MAX_ENTRIES: usize = 1_000_000;
 
+/// Upper bound on the total length of all relative paths in one manifest.
+/// Without it, a hostile filesystem with a million entries below a
+/// directory chain close to `PATH_MAX` would make the walk hold gigabytes of
+/// path names and could get the process killed for lack of memory.
+pub const MAX_PATH_BYTES: usize = 128 * 1024 * 1024;
+
 /// Domain separator for manifest digests.
 const MANIFEST_DOMAIN: &[u8] = b"BootWarden manifest v1\n";
 
@@ -316,11 +322,17 @@ pub struct WalkOptions {
     /// Fail if any entry lives on a different device number than the root
     /// (another filesystem mounted inside the tree).
     pub same_device: bool,
+    /// Fail once the relative paths of all entries add up to more than this
+    /// many bytes.
+    pub max_path_bytes: usize,
 }
 
 impl Default for WalkOptions {
     fn default() -> Self {
-        Self { same_device: true }
+        Self {
+            same_device: true,
+            max_path_bytes: MAX_PATH_BYTES,
+        }
     }
 }
 
@@ -372,6 +384,7 @@ pub fn walk_tree(
 
     // Pass 1: enumerate every entry.
     let mut pending: Vec<Pending> = Vec::new();
+    let mut path_bytes: usize = 0;
     let mut stack: Vec<(PathBuf, Vec<u8>)> = vec![(root.to_path_buf(), Vec::new())];
     while let Some((dir, rel)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -423,6 +436,16 @@ pub fn walk_tree(
                     ),
                 ));
             };
+            path_bytes = path_bytes.saturating_add(child_rel.len());
+            if path_bytes > opts.max_path_bytes {
+                return Err(Error::new(
+                    ErrorKind::Measure,
+                    format!(
+                        "the path names add up to more than {} bytes; refusing to continue",
+                        opts.max_path_bytes
+                    ),
+                ));
+            }
             if kind == EntryKind::Dir {
                 stack.push((abs.clone(), child_rel.clone()));
             }
@@ -484,7 +507,12 @@ fn hash_file(
     progress: &dyn Fn(u64, u64),
     cancel: &AtomicBool,
 ) -> Result<(u64, Digest)> {
-    let nofollow = nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NOCTTY.bits();
+    // O_NONBLOCK: if the entry is no longer a regular file (it was replaced
+    // by a FIFO, say), opening it must not wait for a writer. The type check
+    // below then rejects it. On regular files the flag has no effect.
+    let nofollow = nix::fcntl::OFlag::O_NOFOLLOW.bits()
+        | nix::fcntl::OFlag::O_NOCTTY.bits()
+        | nix::fcntl::OFlag::O_NONBLOCK.bits();
     let mut f: File = OpenOptions::new()
         .read(true)
         .custom_flags(nofollow)
@@ -792,6 +820,67 @@ mod tests {
         let res = walk(t.path());
         fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(res.unwrap_err().kind(), ErrorKind::Measure);
+    }
+
+    #[test]
+    fn total_path_length_is_bounded() {
+        let t = TempDir::new("mf-pathbytes");
+        let long = "n".repeat(200);
+        for i in 0..10 {
+            fs::write(t.path().join(format!("{long}{i}")), b"x").unwrap();
+        }
+        let opts = |max| WalkOptions {
+            max_path_bytes: max,
+            ..WalkOptions::default()
+        };
+        let np = &no_progress;
+        let c = &AtomicBool::new(false);
+        assert_eq!(walk_tree(t.path(), opts(2010), np, c).unwrap().len(), 10);
+        let e = walk_tree(t.path(), opts(2009), np, c).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Measure);
+        assert!(e.to_string().contains("path names"));
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_fifo_fails_instead_of_blocking() {
+        let t = TempDir::new("mf-fifo");
+        let p = t.path().join("f");
+        fs::write(&p, b"x").unwrap();
+        let meta = fs::symlink_metadata(&p).unwrap();
+        let pending = Pending {
+            abs: p.clone(),
+            rel: b"f".to_vec(),
+            kind: EntryKind::File,
+            size: 1,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        fs::remove_file(&p).unwrap();
+        nix::unistd::mkfifo(&p, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        // Run in a thread: without O_NONBLOCK, opening a FIFO with no writer
+        // never returns.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64];
+            let mut done = 0;
+            let r = hash_file(
+                &pending,
+                &mut buf,
+                &mut done,
+                1,
+                &no_progress,
+                &AtomicBool::new(false),
+            );
+            let _ = tx.send(r.map(|_| ()));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening the FIFO blocked");
+        let e = r.unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("changed between listing and opening")
+        );
     }
 
     #[test]

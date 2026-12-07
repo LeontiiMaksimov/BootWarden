@@ -99,7 +99,8 @@ Walking the tree:
   where subvolumes have their own device numbers).
 - Any failure to list a directory, stat an entry or read a file aborts the
   whole measurement with an error. There is no partial manifest.
-- At most 1,000,000 entries are accepted.
+- At most 1,000,000 entries, with at most 128 MiB of path names in
+  total, are accepted.
 
 Not recorded: permissions, ownership, timestamps, extended attributes,
 hard-link relationships, device numbers of device nodes.

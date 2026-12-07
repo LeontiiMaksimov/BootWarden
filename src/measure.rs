@@ -113,6 +113,7 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
         tree.root(),
         WalkOptions {
             same_device: tree.same_device(),
+            ..WalkOptions::default()
         },
         ctx.progress,
         ctx.cancel,
