@@ -968,6 +968,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --no-default-features --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked --no-default-features  # the command-line-only build
 cargo test --locked --lib -- --ignored     # optional, as root: real loop device and mount
 ```
 

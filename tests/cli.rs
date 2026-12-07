@@ -989,6 +989,7 @@ fn devices_listing_shows_candidates() {
     assert!(r.stdout.contains("WWN=0x5002538e40a1b2c3"));
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn interactive_interface_refuses_to_run_without_a_terminal() {
     let m = Machine::enrolled("notty");
@@ -1003,6 +1004,28 @@ fn interactive_interface_refuses_to_run_without_a_terminal() {
         assert_eq!(r.code, 2, "{}", r.all());
         assert!(r.stderr.contains("needs a terminal"));
     }
+}
+
+#[cfg(not(feature = "tui"))]
+#[test]
+fn a_build_without_the_interactive_interface_says_so() {
+    let m = Machine::enrolled("notui");
+    for args in [&[][..], &["tui"]] {
+        let r = ran(m
+            .cmd()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap());
+        assert_eq!(r.code, 2, "{}", r.all());
+        assert!(r.stderr.contains("this build has no interactive interface"));
+    }
+    let r = ran(m.cmd().arg("--help").output().unwrap());
+    assert!(
+        r.stdout
+            .contains("This build has no interactive interface.")
+    );
 }
 
 #[test]

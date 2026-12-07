@@ -41,7 +41,7 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm"]
 signal-hook = { version = "0.3", default-features = false }
 
 [dev-dependencies]
-bootwarden = { path = ".", features = ["test-seams"] }
+bootwarden = { path = ".", default-features = false, features = ["test-seams"] }
 
 [profile.release]
 overflow-checks = true
