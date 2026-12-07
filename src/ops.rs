@@ -301,6 +301,20 @@ pub fn uncovered_notes(devices: &[BlockDevice], top: &BlockDevice) -> Vec<String
     out
 }
 
+/// The enrolled target of `kind` that measures `dev` (`None` for UEFI
+/// variables) now, if there is one.
+pub fn enrolled_as<'a>(
+    targets: &'a [Target],
+    devices: &[BlockDevice],
+    dev: Option<&BlockDevice>,
+    kind: TargetKind,
+) -> Option<&'a Target> {
+    targets.iter().find(|t| {
+        t.kind == kind
+            && dev.is_none_or(|d| t.locator.resolve(devices).is_ok_and(|x| x.kname == d.kname))
+    })
+}
+
 /// A measured, not yet stored enrollment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepared {
@@ -435,6 +449,33 @@ pub fn prepare_enroll(
             if kind.needs_whole_disk() {
                 // Disk-level targets are found by the disk's identity alone.
                 locator.fs_uuid = None;
+            }
+            // Enroll only what verification will find again, by the same
+            // rules: a device whose identifiers are shared with another one
+            // (a clone, a duplicate filesystem UUID) would be an error on
+            // every later run, and its baseline would be of doubtful origin.
+            match locator.resolve(devices) {
+                Ok(found) if found.kname == dev.kname => {}
+                Ok(found) => {
+                    return Err(Error::new(
+                        ErrorKind::Ambiguous,
+                        format!(
+                            "{} cannot be enrolled: its identifiers lead to {} instead",
+                            dev.path.display(),
+                            found.path.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(Error::new(
+                        e.kind(),
+                        format!(
+                            "{} cannot be enrolled, because it could not be told apart from \
+                             other devices later: {e}",
+                            dev.path.display()
+                        ),
+                    ));
+                }
             }
             warnings.extend(locator.weakness_notes());
             untrusted = disk_in_use_reasons(devices, mounts, dev);
@@ -804,6 +845,64 @@ mod tests {
         let p = prepare_enroll_spec(&sys, Some("sda"), TargetKind::DiskHead).unwrap();
         assert!(p.locator.whole_disk);
         assert!(p.warnings.is_empty());
+    }
+
+    #[test]
+    fn enroll_refuses_what_verification_could_not_tell_apart() {
+        let tmp = TempDir::new("ops-dup");
+        let (sys, _) = fake_disk(&tmp);
+        let mut twin = sys.devices.lock().unwrap()[1].clone();
+        twin.kname = "sdb1".into();
+        twin.partuuid = Some("p-other".into());
+        twin.parents = vec![];
+        sys.devices.lock().unwrap().push(twin);
+        // The LUKS UUID is carried by a second device: verification would
+        // report the target as ambiguous every time, so it is not enrolled.
+        let e = prepare_enroll_spec(&sys, Some("sda1"), TargetKind::LuksHeader).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Ambiguous, "{e}");
+        assert!(e.to_string().contains("cannot be enrolled"), "{e}");
+        assert!(e.to_string().contains("also carried by"), "{e}");
+        sys.devices.lock().unwrap().pop();
+        prepare_enroll_spec(&sys, Some("sda1"), TargetKind::LuksHeader).unwrap();
+    }
+
+    #[test]
+    fn enrolled_as_finds_the_target_measuring_a_device() {
+        let tmp = TempDir::new("ops-enrolled-as");
+        let (sys, _) = fake_disk(&tmp);
+        let mut store = StoreData::new(0);
+        prepare_enroll_spec(&sys, Some("sda1"), TargetKind::LuksHeader)
+            .unwrap()
+            .enroll_into(&mut store, Some("luks"), 1)
+            .unwrap();
+        let listing = Listing::take(&sys).unwrap();
+        let sda1 = listing.find("sda1").unwrap();
+        let sda = listing.find("sda").unwrap();
+        let found = enrolled_as(
+            &store.targets,
+            &listing.devices,
+            Some(sda1),
+            TargetKind::LuksHeader,
+        );
+        assert_eq!(found.map(|t| t.name.as_str()), Some("luks"));
+        assert!(
+            enrolled_as(
+                &store.targets,
+                &listing.devices,
+                Some(sda1),
+                TargetKind::Raw
+            )
+            .is_none()
+        );
+        assert!(
+            enrolled_as(
+                &store.targets,
+                &listing.devices,
+                Some(sda),
+                TargetKind::LuksHeader
+            )
+            .is_none()
+        );
     }
 
     #[test]

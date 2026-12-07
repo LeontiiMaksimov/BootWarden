@@ -887,14 +887,9 @@ impl App {
             .into_iter()
             .map(|candidate| {
                 let dev = candidate.device(&devices);
-                let already_enrolled = self.targets().iter().any(|t| {
-                    t.kind == candidate.kind
-                        && dev.is_none_or(|d| {
-                            t.locator
-                                .resolve(&devices)
-                                .is_ok_and(|x| x.kname == d.kname)
-                        })
-                });
+                let already_enrolled =
+                    crate::ops::enrolled_as(self.targets(), &devices, dev, candidate.kind)
+                        .is_some();
                 EnrollRow {
                     device_desc: dev
                         .map_or_else(|| "this machine".to_owned(), BlockDevice::describe),
