@@ -251,7 +251,8 @@ pub enum Command {
   1  MISMATCH                    at least one target differs
   3  NOT VERIFIED                a target could not be measured, or nothing is enrolled
   3  PARTIAL MATCH               you named targets; the others were not checked
-  3  MATCH, BUT NOT TRUSTWORTHY  the disk under test has mounted filesystems
+  3  MATCH, BUT NOT TRUSTWORTHY  the disk under test has mounted filesystems, or
+                                 a disk that no target is on is attached
   4  the store could not be opened; 130 interrupted
 
 EXAMPLES:
@@ -839,7 +840,7 @@ fn print_report(report: &Report, detail: Detail) {
     }
 }
 
-fn print_untrusted(reasons: &[&str]) {
+fn print_untrusted(reasons: &[String]) {
     for r in reasons {
         out!("NOT TRUSTWORTHY: {r}.");
     }

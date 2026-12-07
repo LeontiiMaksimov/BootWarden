@@ -295,7 +295,7 @@ Overall result:
 | at least one mismatch | `MISMATCH` | 1 |
 | no mismatch, at least one error, or no targets | `NOT VERIFIED` | 3 |
 | the selected targets match, but not every enrolled target was selected | `PARTIAL MATCH` | 3 |
-| all match, but an untrusted-environment reason exists | `MATCH, BUT NOT TRUSTWORTHY` | 3 (0 with `--allow-untrusted-env`) |
+| all match, but an untrusted-environment reason exists, or an unwatched disk is attached | `MATCH, BUT NOT TRUSTWORTHY` | 3 (0 with `--allow-untrusted-env`) |
 | all match | `MATCH` | 0 |
 
 Two of these rules are strict on purpose, and were kept after looking at
@@ -307,6 +307,15 @@ them from the user's side:
   for the boot decision. Checking one target on its own is what `diff` is
   for (exit 0 when it equals its baseline). The message names the
   number of targets not checked and says to run `verify` without names.
+- **A disk that no target is on makes a match untrustworthy.** The
+  firmware boots whatever its boot order names, and a second disk (an
+  added internal drive, a USB stick left in a port) can carry its own boot
+  loader that shows a convincing passphrase prompt. When every enrolled
+  target matched, every whole disk that is not the disk of an enrolled
+  target is listed (`verify::unwatched_disks`), except disks with a
+  mounted filesystem (the live USB, the medium holding the store), empty
+  devices, and loop, optical, RAM, zram and eMMC boot devices. Such a disk
+  is either disconnected or enrolled.
 - **A mounted filesystem anywhere on the disk under test makes a match
   untrustworthy.** On the intended setup (booted from the live USB)
   nothing on the internal disk is mounted, so the rule costs nothing.

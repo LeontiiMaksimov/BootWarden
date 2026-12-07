@@ -49,7 +49,11 @@ It also notices:
   never as a match);
 - a store that was modified without the password (refused);
 - an enrolled partition that now sits on a different disk, or two devices
-  that claim the same identity (reported as an error).
+  that claim the same identity (reported as an error);
+- a disk that no enrolled target is on (a second internal disk, a USB
+  stick left in a port): the firmware could boot it instead, so a match
+  is then `MATCH, BUT NOT TRUSTWORTHY`. A disk the live system cannot see
+  at all (no driver, hidden behind a controller) is not noticed.
 
 ## Assumptions
 

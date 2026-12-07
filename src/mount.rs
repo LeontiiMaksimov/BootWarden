@@ -416,13 +416,9 @@ mod tests {
         );
         // btrfs: no log replay, and always the top-level tree rather than
         // the default subvolume the disk names.
-        assert!(
-            mount_data_candidates("btrfs")
-                .unwrap()
-                .iter()
-                .all(|d| d.is_some_and(|s| s.contains("nologreplay")
-                    && s.split(',').any(|o| o == "subvolid=5")))
-        );
+        assert!(mount_data_candidates("btrfs").unwrap().iter().all(|d| {
+            d.is_some_and(|s| s.contains("nologreplay") && s.split(',').any(|o| o == "subvolid=5"))
+        }));
     }
 
     #[test]

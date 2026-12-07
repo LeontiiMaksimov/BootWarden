@@ -879,8 +879,9 @@ const HELP: &[&str] = &[
     "NOT VERIFIED: a target could not be measured (disk missing, unreadable, ambiguous, \
      interrupted). Nothing is known about it. This is a failure, not a pass.",
     "MATCH, BUT NOT TRUSTWORTHY: the measurements match, but a filesystem of the disk under \
-     test is mounted, so this system may be running from it. Unmount it or boot the live \
-     USB, then verify again.",
+     test is mounted, so this system may be running from it (unmount it or boot the live \
+     USB), or a disk that no target is on is attached, which the firmware could boot \
+     instead (disconnect it, or enroll it). Then verify again.",
     "Only MATCH means go ahead.",
     "",
     "KEYS",

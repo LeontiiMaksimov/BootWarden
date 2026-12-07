@@ -939,6 +939,19 @@ fn efivars_target_end_to_end() {
     let r = m.run(&["enroll", "--efivars"]);
     assert_eq!(r.code, 0, "{}", r.all());
     assert!(r.stdout.contains("3 variables"));
+    // UEFI variables alone leave the internal disk unwatched: the firmware
+    // could boot anything from it.
+    let r = m.run(&["verify"]);
+    assert_eq!(r.code, 3, "{}", r.all());
+    assert!(r.stdout.contains("RESULT: MATCH, BUT NOT TRUSTWORTHY"));
+    assert!(
+        r.stdout
+            .contains("is attached, but no enrolled target is on it"),
+        "{}",
+        r.stdout
+    );
+    let r = m.run(&["enroll", "--recommended", m.disk.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{}", r.all());
     assert_eq!(m.run(&["verify"]).code, 0);
     // BootCurrent changes with every boot of the USB stick: ignored.
     fs::write(dir.join(format!("BootCurrent-{g}")), b"\x06\0\0\0\x05\0").unwrap();

@@ -345,7 +345,7 @@ interface never relies on colour alone: every result is spelled out.
 | `MISMATCH` | At least one target differs from its baseline. The differences are listed. | 1 |
 | `NOT VERIFIED` | At least one target could not be measured completely (device missing, read error, mount failure, interrupted), or nothing is enrolled. Nothing is known about those targets. | 3 |
 | `PARTIAL MATCH` | You named targets on the command line and they match, but the other enrolled targets were not checked. | 3 |
-| `MATCH, BUT NOT TRUSTWORTHY` | The measurements match, but a filesystem of the disk under test is mounted, so this system may be running from it, and a compromised system can fake what it reads. | 3 |
+| `MATCH, BUT NOT TRUSTWORTHY` | The measurements match, but either a filesystem of the disk under test is mounted, so this system may be running from it, and a compromised system can fake what it reads; or a disk that no enrolled target is on is attached, and the firmware could boot that disk instead of the one that was checked. | 3 |
 
 Per target, the status is `MATCH`, `MISMATCH` or `ERROR`. An error never
 counts as a match. A mismatch is reported on every run until you restore
@@ -589,6 +589,16 @@ the live USB; if you are on it, `umount` the device and verify again.
 **`NOT TRUSTWORTHY: disk /dev/... has mounted filesystems (PATH)`**, result `MATCH, BUT NOT TRUSTWORTHY`
 Unmount every filesystem of the disk under test, or boot the live USB,
 then verify again. Do not type the disk passphrase until then.
+
+**`NOT TRUSTWORTHY: disk /dev/... is attached, but no enrolled target is on it`**, result `MATCH, BUT NOT TRUSTWORTHY`
+A disk other than the checked one (and other than the live USB, which is
+recognised by its mounted filesystems) is connected. The firmware could
+boot it instead of the disk you checked, and nothing on it is measured.
+If you did not plug it in yourself, treat it as a sign of tampering and do
+not type the disk passphrase. If it belongs to the machine (a second
+internal disk), enroll it as well (`bootwarden enroll --recommended
+DISK`), then verify again. A stick you booted from that is no longer
+mounted (a live system copied to RAM) is reported too: unplug it.
 
 **`note: the disk reports no WWN or serial number`**
 Common for loop devices, some USB adapters and virtual machines. The

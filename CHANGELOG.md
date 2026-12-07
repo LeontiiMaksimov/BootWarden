@@ -56,6 +56,13 @@ Fixes from a review that attacked the tool as an evil maid would:
   btrfs is now always mounted at its top level (`subvolid=5`), with every
   subvolume below it measured. A btrfs target whose default subvolume is
   not the top level shows as a mismatch once after upgrading.
+- **A second bootable disk went unnoticed.** Verification checked only the
+  enrolled targets, so a disk or USB stick the attacker added, with a boot
+  loader of its own placed first in the boot order, left the result at
+  `MATCH`. A full run that matches now lists every whole disk that no
+  enrolled target is on (other than the live USB, recognised by its
+  mounted filesystems) and reports `MATCH, BUT NOT TRUSTWORTHY`, exit
+  code 3, until the disk is disconnected or enrolled.
 
 ### Added
 

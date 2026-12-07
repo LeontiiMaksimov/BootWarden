@@ -230,12 +230,23 @@ pub struct Report {
     pub enrolled: usize,
     /// True if the run was cut short by a signal or by the user.
     pub interrupted: bool,
+    /// Disks attached to the machine that no enrolled target is on, other
+    /// than the one the live system runs from (see [`unwatched_disks`]),
+    /// as descriptions safe to print. Filled in only for a run that matched
+    /// every enrolled target: it is what keeps such a run from being a
+    /// plain `MATCH`.
+    pub unwatched_disks: Vec<String>,
 }
 
 impl Report {
     /// True if any target was measured from an environment that cannot be
-    /// trusted.
+    /// trusted, or a disk that nothing checks is attached.
     pub fn untrusted(&self) -> bool {
+        self.targets.iter().any(|t| !t.untrusted.is_empty()) || !self.unwatched_disks.is_empty()
+    }
+
+    /// True if a filesystem of a disk under test is mounted.
+    fn disk_in_use(&self) -> bool {
         self.targets.iter().any(|t| !t.untrusted.is_empty())
     }
 
@@ -291,12 +302,18 @@ impl Report {
     }
 
     /// Distinct reasons, over all targets, why the run cannot be trusted.
-    pub fn untrusted_reasons(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
+    pub fn untrusted_reasons(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
         for r in self.targets.iter().flat_map(|t| &t.untrusted) {
-            if !out.contains(&r.as_str()) {
-                out.push(r);
+            if !out.contains(r) {
+                out.push(r.clone());
             }
+        }
+        for d in &self.unwatched_disks {
+            out.push(format!(
+                "disk {d} is attached, but no enrolled target is on it. The firmware could boot \
+                 it instead of the disk that was checked"
+            ));
         }
         out
     }
@@ -449,7 +466,7 @@ impl Report {
                     vec![NO_PASSPHRASE.to_owned(), next],
                 )
             }
-            Overall::Match if self.untrusted() => (
+            Overall::Match if self.disk_in_use() => (
                 Level::Warn,
                 "MATCH, BUT NOT TRUSTWORTHY",
                 "All measurements equal their baselines, but the disk under test has mounted \
@@ -463,6 +480,40 @@ impl Report {
                          the live USB, then run `bootwarden verify` again.",
                         "Unmount every filesystem of the disk under test (see the target's \
                          details) or boot the live USB, then press v.",
+                    ),
+                ],
+            ),
+            Overall::Match if self.untrusted() => (
+                Level::Warn,
+                "MATCH, BUT NOT TRUSTWORTHY",
+                format!(
+                    "All measurements equal their baselines, but {} that BootWarden does not \
+                     check {} attached: {}. The firmware could boot {} instead of the disk that \
+                     was checked.",
+                    count(self.unwatched_disks.len(), "disk", "disks"),
+                    if self.unwatched_disks.len() == 1 {
+                        "is"
+                    } else {
+                        "are"
+                    },
+                    self.unwatched_disks.join("; "),
+                    if self.unwatched_disks.len() == 1 {
+                        "it"
+                    } else {
+                        "one of them"
+                    },
+                ),
+                vec![
+                    NO_PASSPHRASE.to_owned(),
+                    "Disconnect every disk that is not part of this machine (a USB stick or \
+                     disk you did not plug in yourself is a warning sign in itself)."
+                        .to_owned(),
+                    pick(
+                        "If such a disk belongs to this machine, enroll it too (`bootwarden \
+                         enroll --recommended DISK`, or `bootwarden enroll --kind disk-head \
+                         DISK`), then run `bootwarden verify` again.",
+                        "If such a disk belongs to this machine, enroll it too (press e), then \
+                         press v.",
                     ),
                 ],
             ),
@@ -616,12 +667,64 @@ pub fn verify_targets(
     if overall == Overall::Match && (interrupted || reports.len() < enrolled) {
         overall = Overall::Incomplete;
     }
+    // A match of every enrolled target says nothing about a disk that no
+    // target is on, and the firmware may boot that one instead.
+    let unwatched = match &listing {
+        Ok(l) if overall == Overall::Match => {
+            let watched: Vec<&BlockDevice> = targets
+                .iter()
+                .filter_map(|t| resolve_target(&l.devices, t).ok().flatten())
+                .collect();
+            unwatched_disks(&l.devices, &l.mounts, &watched)
+                .into_iter()
+                .map(BlockDevice::describe)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     Report {
         targets: reports,
         overall,
         enrolled,
         interrupted,
+        unwatched_disks: unwatched,
     }
+}
+
+/// Whole disks that the firmware could boot from but that nothing in
+/// `watched` (the devices of the enrolled targets) sits on.
+///
+/// Left out: disks with a mounted filesystem (the live USB, or the medium
+/// holding the store; a mounted internal disk is reported per target by
+/// [`disk_in_use_reasons`]), empty devices such as card readers without a
+/// card, and devices that are not disks the firmware boots from (loop,
+/// optical, RAM and zram devices, eMMC boot areas).
+pub fn unwatched_disks<'a>(
+    devices: &'a [BlockDevice],
+    mounts: &[MountEntry],
+    watched: &[&BlockDevice],
+) -> Vec<&'a BlockDevice> {
+    let watched_tops: Vec<&str> = watched
+        .iter()
+        .flat_map(|d| device::top_level_of(devices, d))
+        .map(|t| t.kname.as_str())
+        .collect();
+    let not_bootable = |k: &str| {
+        k.starts_with("zram")
+            || k.starts_with("ram")
+            || (k.starts_with("mmcblk") && k.contains("boot"))
+    };
+    devices
+        .iter()
+        .filter(|d| d.is_top_level() && d.dev_type == "disk" && d.size > 0)
+        .filter(|d| !not_bootable(&d.kname))
+        .filter(|d| !watched_tops.contains(&d.kname.as_str()))
+        .filter(|d| {
+            device::subtree_of(devices, d)
+                .iter()
+                .all(|s| device::mounts_of(s, mounts).is_empty())
+        })
+        .collect()
 }
 
 /// Measure one target and compare it with its baseline.
@@ -1112,6 +1215,79 @@ mod tests {
         let rep = run(&r);
         assert!(!rep.untrusted());
         assert_eq!(rep.exit_code(false), EXIT_MATCH);
+    }
+
+    #[test]
+    fn an_unwatched_disk_makes_a_match_untrustworthy() {
+        let r = rig();
+        let extra = |kname: &str, dev_type: &str, size: u64| BlockDevice {
+            kname: kname.into(),
+            path: format!("/dev/{kname}").into(),
+            dev_type: dev_type.into(),
+            size,
+            model: Some("Evil\u{1b}[2J Stick".into()),
+            maj_min: Some((8, 16)),
+            ..Default::default()
+        };
+        // Devices the firmware does not boot, or empty readers: ignored.
+        r.sys.devices.lock().unwrap().extend([
+            extra("loop0", "loop", 1 << 20),
+            extra("sr0", "rom", 1 << 20),
+            extra("zram0", "disk", 1 << 20),
+            extra("mmcblk0boot0", "disk", 1 << 20),
+            extra("sdc", "disk", 0),
+        ]);
+        let rep = run(&r);
+        assert!(rep.unwatched_disks.is_empty(), "{:?}", rep.unwatched_disks);
+        assert_eq!(rep.exit_code(false), EXIT_MATCH);
+
+        // A second disk that nothing checks: the firmware could boot it.
+        r.sys
+            .devices
+            .lock()
+            .unwrap()
+            .push(extra("sdb", "disk", 1 << 30));
+        let rep = run(&r);
+        assert_eq!(rep.overall, Overall::Match);
+        assert_eq!(rep.unwatched_disks.len(), 1);
+        assert!(rep.untrusted());
+        assert_eq!(rep.exit_code(false), EXIT_ERROR);
+        assert_eq!(rep.recorded_overall(), Overall::Incomplete);
+        let h = rep.headline();
+        assert_eq!(h.title, "MATCH, BUT NOT TRUSTWORTHY");
+        assert_ne!(h.level, Level::Good);
+        assert!(h.text.contains("/dev/sdb"), "{}", h.text);
+        assert!(!h.text.contains('\u{1b}'), "unescaped label: {}", h.text);
+        assert!(h.advice.iter().any(|a| a.contains("Disconnect")));
+        let reasons = rep.untrusted_reasons();
+        assert!(
+            reasons.iter().any(|r| r.contains("/dev/sdb")),
+            "{reasons:?}"
+        );
+
+        // The disk the live system runs from has mounted filesystems.
+        *r.sys.mounts.lock().unwrap() = vec![mount_entry((8, 16), "/", false)];
+        let rep = run(&r);
+        assert!(rep.unwatched_disks.is_empty());
+        assert_eq!(rep.exit_code(false), EXIT_MATCH);
+        *r.sys.mounts.lock().unwrap() = Vec::new();
+
+        // A mismatch or a partial run is reported as such, not drowned in
+        // notes about other disks.
+        fs::write(r.boot.join("x"), b"x").unwrap();
+        let rep = run(&r);
+        assert_eq!(rep.overall, Overall::Mismatch);
+        assert!(rep.unwatched_disks.is_empty());
+        fs::remove_file(r.boot.join("x")).unwrap();
+        let subset = [r.store.find("boot").unwrap()];
+        let rep = verify_targets(
+            r.sys.as_ref(),
+            &subset,
+            4,
+            &no_events,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(rep.headline().title, "PARTIAL MATCH");
     }
 
     #[test]
