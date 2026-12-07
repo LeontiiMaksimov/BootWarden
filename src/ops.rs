@@ -19,6 +19,13 @@ use crate::verify::{Diff, compare, disk_in_use_reasons};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+/// Shown when a filesystem is enrolled in file mode: what it does not cover.
+pub const FILE_MODE_NOTE: &str = "file mode compares the files as the Linux kernel shows them. \
+     Boot loaders and firmware read the filesystem with their own drivers, and a crafted \
+     filesystem can show them different files than Linux sees (docs/THREAT_MODEL.md, \
+     \"Gaps in what is measured\"). If the installed system mounts this filesystem read-only, \
+     enroll it with --kind raw as well: raw mode covers every byte";
+
 /// Filesystems up to this size are suggested as "probably /boot".
 const SMALL_FS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -375,6 +382,9 @@ pub fn prepare_enroll(
             }
             warnings.extend(locator.weakness_notes());
             untrusted = disk_in_use_reasons(devices, mounts, dev);
+            if kind == TargetKind::Files {
+                warnings.push(FILE_MODE_NOTE.to_owned());
+            }
             if kind == TargetKind::Raw
                 && dev
                     .fstype

@@ -558,9 +558,9 @@ variable names.
 
 ## 10. Known weak points
 
-- Only ext4 mounting was exercised against a real kernel (a loop device
-  in a container). Other filesystem types, real disks, real LUKS headers
-  and real efivarfs were not.
+- Only ext4 and btrfs mounting were exercised against a real kernel (a
+  loop device in a container). Other filesystem types, real disks, real
+  LUKS headers and real efivarfs were not.
 - Identification relies on identifiers the disk reports about itself.
   A disk whose firmware lies is outside what software can check.
 - `blockdev --setro` is a separate step from `mount`; a kernel that
@@ -568,3 +568,9 @@ variable names.
 - The parsers for GPT, MBR, LUKS and `lsblk`/`blkid` output have unit
   tests but were not fuzzed.
 - Rollback detection depends on the user (section 6.5).
+- File mode measures what the live system's kernel shows. Boot loaders
+  and firmware parse the same filesystem with their own code; where they
+  disagree, a `MATCH` says nothing about what they load. This was
+  reproduced for ext4 directories (an index-unreferenced directory block
+  that GRUB-style linear lookups read and Linux does not). Raw targets are
+  the remedy; the threat model explains when they are practical.

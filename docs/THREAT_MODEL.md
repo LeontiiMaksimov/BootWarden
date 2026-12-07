@@ -2,7 +2,10 @@
 
 This document says what BootWarden is for, what it assumes, what it
 detects and, most importantly, what it does not detect. A `MATCH` is only
-worth as much as the assumptions below.
+worth as much as the assumptions below. The attacks that the recommended
+targets do not catch are listed in
+[Gaps in what is measured](#gaps-in-what-is-measured); read that section
+first.
 
 ## The situation
 
@@ -54,6 +57,76 @@ It also notices:
   stick left in a port): the firmware could boot it instead, so a match
   is then `MATCH, BUT NOT TRUSTWORTHY`. A disk the live system cannot see
   at all (no driver, hidden behind a controller) is not noticed.
+
+## Gaps in what is measured
+
+Read this before you rely on a `MATCH`. With the recommended targets, a
+`MATCH` does **not** rule out the following. They were found in an
+adversarial review of version 0.2; the first one was reproduced.
+
+1. **A boot loader can read a filesystem differently from Linux (file
+   mode).** File mode records the files as the live system's kernel shows
+   them. GRUB and the UEFI firmware read `/boot` and the EFI system
+   partition with their own drivers, and the filesystem metadata that
+   decides which bytes a file name refers to is not measured. A crafted
+   filesystem can show the two readers different files.
+
+   Reproduced on ext4 with the release binary: GRUB finds a file by
+   scanning a directory's blocks in order, Linux by following the
+   directory's hash index. The attacker moved one directory block, pointed
+   the index at the moved copy, and put a block in the old place that the
+   index no longer references, holding a second `grub.cfg` that names a
+   hidden inode. Linux, and so BootWarden, sees the original files:
+   `RESULT: MATCH`. A reader that scans the directory in order (`debugfs`
+   in the test, GRUB by its design) reads the attacker's `grub.cfg`.
+
+   Tricks of the same kind are likely possible elsewhere and were not
+   tried: the second FAT copy, reserved sectors and boot sector of the
+   ESP, if a firmware's FAT driver uses them; filesystem journals that a
+   boot loader honours but the measurement does not replay; partition
+   tables nested inside a partition (GRUB can read them, Linux ignores
+   them), combined with a filesystem copy that `search --fs-uuid` finds
+   first. (A btrfs default subvolume pointing at a clean snapshot was such
+   a gap; it is closed: btrfs is measured from its top level.)
+
+   **What closes it:** raw mode for that partition. Raw mode measures every
+   byte, so there is nothing left for two readers to disagree about. It
+   reports a mismatch whenever the installed system writes to the
+   filesystem, which every read-write mount does. If you can mount `/boot`
+   and the ESP read-only in the installed system (`ro` in `/etc/fstab`,
+   `mount -o remount,rw` only for updates), enroll them in raw mode in
+   addition to file mode (`bootwarden enroll DEVICE --kind raw --name
+   boot-raw`): file mode explains a change, raw mode makes sure there is
+   no other. Check over a few boots that the raw targets stay `MATCH`
+   before you rely on them.
+
+2. **UEFI boot entries, unless you enroll `efivars`.** The firmware decides
+   what to boot from variables stored on the mainboard (`BootOrder`,
+   `Boot####`, `Driver####`), not on the disk. The recommended targets do
+   not include them. An attacker can add an entry that boots from the
+   network (PXE or HTTP boot) and shows a fake passphrase prompt, with
+   nothing changed on the disk. The `efivars` target detects this, at the
+   cost of noise (see the README). A firmware setup password and network
+   boot switched off in the firmware make it harder. `PlatformRecovery####`
+   and `OsRecovery####` entries are not tracked even by `efivars`.
+
+3. **Disks the live system cannot see.** A match is not trustworthy while
+   a disk that no enrolled target is on is attached, but only disks the
+   live system lists are known. A device it has no driver for, or one
+   hidden behind a storage controller mode, is not noticed.
+
+4. **Logical partitions and partition boot sectors.** On MBR disks, the
+   records that describe logical partitions lie inside the extended
+   partition, outside the disk head; added, moved or resized logical
+   partitions are not noticed by the disk head target. The boot sector of
+   a filesystem measured in file mode is not measured; this matters if
+   your machine chainloads it (BIOS).
+
+5. **Free and unallocated space.** Space between partitions, after the
+   last partition, and inside a filesystem in file mode (free blocks,
+   deleted data, journal) is not measured. Code placed there is inert
+   unless something that runs reads it, but item 1 shows that unmeasured
+   metadata can make a boot loader read it.
 
 ## Assumptions
 
@@ -127,12 +200,14 @@ below that.
   and is out of scope.
 - **Unallocated space.** Space between partitions and after the last
   partition is not measured (except what a `disk-head`, `backup-gpt` or
-  `raw` target covers). Code hidden there is inert unless something that
-  *is* measured was changed to load it, or unless your existing boot code
-  already reads from such a place.
+  `raw` target covers). See [Gaps in what is measured](#gaps-in-what-is-measured):
+  in file mode, unmeasured filesystem metadata can make a boot loader read
+  such places.
 - **File metadata.** In file mode, permissions, ownership, timestamps and
   extended attributes are not recorded. They do not influence what the
-  firmware and boot loader execute.
+  firmware and boot loader execute. Directory structure that decides which
+  file a name refers to is not recorded either; see
+  [Gaps in what is measured](#gaps-in-what-is-measured), item 1.
 - **Unencrypted swap or hibernation images** are not handled.
 
 ### Risks BootWarden itself introduces
@@ -164,10 +239,14 @@ update") defeats it.
 ## What a MATCH means, precisely
 
 > Assuming the firmware, the hardware and the live USB are honest, the
-> enrolled regions and files of the internal disk are bit-for-bit what
-> they were when you last accepted their baselines.
+> enrolled regions of the internal disk, and the files of its enrolled
+> filesystems as the live system's kernel shows them, are bit-for-bit what
+> they were when you last accepted their baselines, and no other disk the
+> live system can see is attached.
 
-It does not mean the machine is safe.
+It does not mean the machine is safe, and it does not mean that a boot
+loader reading those filesystems sees the same files (see
+[Gaps in what is measured](#gaps-in-what-is-measured)).
 
 ## Complementary measures
 

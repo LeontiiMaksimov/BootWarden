@@ -54,6 +54,18 @@ Read this before you rely on a `MATCH`.
   `/dev/sda` on a real machine.
 - **It only detects.** It does not prevent tampering and it repairs
   nothing.
+- **File mode trusts that the boot loader reads a filesystem the way Linux
+  does, and that is not guaranteed.** An adversarial review reproduced a
+  crafted ext4 `/boot` on which BootWarden reports `MATCH` while a reader
+  that scans directories the way GRUB does loads a different `grub.cfg`.
+  Raw mode closes this but reports every write to the filesystem; it is
+  practical when the installed system mounts `/boot` and the ESP
+  read-only. Details: [Gaps in what is measured](docs/THREAT_MODEL.md#gaps-in-what-is-measured).
+- **UEFI boot entries are not checked by default.** An attacker can make
+  the firmware boot from the network or another device without touching
+  the disk. Only the optional `efivars` target notices that.
+- **A second disk** that no target is on makes a match `NOT TRUSTWORTHY`,
+  but only if the live system can see it.
 - **It cannot see** firmware implants, hardware keyloggers, a tampered
   live USB stick, or anything else listed in
   [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). If the stick was tampered
@@ -61,9 +73,9 @@ Read this before you rely on a `MATCH`.
 - **It cannot judge the state you enroll.** It tells you that something
   changed after you recorded the baseline, not that the baseline was
   clean. Enroll right after installing the operating system.
-- **Filesystems.** Only ext4 has been mounted for real. The mount options
-  for vfat, exfat, ext2/3, xfs and btrfs are implemented from the kernel
-  documentation and are untested. A mount that fails is an error; there is
+- **Filesystems.** Only ext4 and btrfs have been mounted for real. The
+  mount options for vfat, exfat, ext2/3 and xfs are implemented from the
+  kernel documentation and are untested. A mount that fails is an error; there is
   no fallback to weaker options.
 - **LUKS.** The header parsers were tested against synthetic headers built
   by the test suite, not against headers written by `cryptsetup`.
@@ -73,8 +85,9 @@ Read this before you rely on a `MATCH`.
   verify with the same live system; another one may show the same files
   under other names, which appears as a mismatch.
 - **Not supported:** boot material on software RAID or LVM; the boot
-  records of extended and logical MBR partitions; `disk-head` on a disk
-  without a partition table.
+  records of extended and logical MBR partitions (added or moved logical
+  partitions are not noticed); `disk-head` on a disk without a partition
+  table.
 - **Mounting has a cost.** File mode lets the kernel parse a filesystem an
   attacker may have crafted. See the threat model.
 - **Rollback of the store** (an attacker puts back an older copy) is
@@ -230,6 +243,7 @@ Enrolled 'luks-header' (luks-header): /dev/loop0p3 (part, 134.0 MiB, crypto_LUKS
     ...
 
 note: the disk reports no WWN or serial number, so this target is recognised only by identifiers stored on the disk itself; a cloned copy on another disk could not be told apart from the original
+note: file mode compares the files as the Linux kernel shows them. Boot loaders and firmware read the filesystem with their own drivers, and a crafted filesystem can show them different files than Linux sees (docs/THREAT_MODEL.md, "Gaps in what is measured"). If the installed system mounts this filesystem read-only, enroll it with --kind raw as well: raw mode covers every byte
 
 Saved. Run `bootwarden verify` now to confirm everything matches.
 
@@ -293,13 +307,26 @@ File mode or raw mode for a filesystem? File mode stays quiet when nothing
 meaningful changed and explains what did. Raw mode covers every byte,
 including free space, filesystem metadata and the partition's boot sector,
 but it reports a mismatch after almost any read-write mount and can only
-say *where* bytes changed. With raw mode for `/boot` or the ESP, expect to
-accept a new baseline after every boot of the installed system.
+say *where* bytes changed. With raw mode for `/boot` or the ESP mounted read-write by the installed
+system, expect to accept a new baseline after every boot.
 
 File mode does **not** cover permissions, owners, timestamps and extended
 attributes; free space and deleted data; the filesystem's own boot sector
-and reserved areas. If your machine boots through a partition boot record
-(BIOS chainloading), enroll that partition in raw mode as well.
+and reserved areas; and the directory structures that decide which file a
+name refers to. The last point matters: a boot loader reads the filesystem
+with its own driver, and a crafted filesystem can show it other files than
+Linux sees (reproduced for ext4 and GRUB's way of reading directories; see
+[Gaps in what is measured](docs/THREAT_MODEL.md#gaps-in-what-is-measured)).
+If your machine boots through a partition boot record (BIOS
+chainloading), enroll that partition in raw mode as well.
+
+For the strongest check, have the installed system mount `/boot` and the
+ESP read-only (`ro` in `/etc/fstab`; `mount -o remount,rw /boot` only for
+updates) and enroll both in raw mode in addition to file mode, for example
+`bootwarden enroll /dev/nvme0n1p2 --kind raw --name boot-raw`. Raw mode
+leaves nothing for two readers to disagree about. Confirm over a few boots
+that the raw targets stay `MATCH`; if they do not, something still writes
+to the filesystem.
 
 Targets are found again by partition UUID, filesystem UUID and the WWN or
 serial number of the disk, never by names such as `/dev/sda1`. If two

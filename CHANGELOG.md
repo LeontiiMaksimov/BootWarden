@@ -81,6 +81,13 @@ Fixes from a review that attacked the tool as an evil maid would:
   then lead to a fresh baseline of a possibly tampered disk. The message
   now says that a requirement higher than the one chosen at creation means
   the header was modified.
+- **Documented what file mode cannot see**, prominently, in the threat
+  model ("Gaps in what is measured"), the README and at enrollment: a
+  crafted ext4 `/boot` was shown to give `MATCH` while a GRUB-style
+  directory scan loads another `grub.cfg`; UEFI boot entries are not
+  checked unless `efivars` is enrolled; logical MBR partitions are not
+  covered. Raw targets on a `/boot` and ESP that the installed system
+  mounts read-only close the first gap.
 
 ### Added
 

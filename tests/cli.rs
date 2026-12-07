@@ -722,6 +722,13 @@ fn enroll_single_devices_with_explicit_kinds_and_names() {
             .contains("PARTUUID=aaaaaaaa-0003-4000-8000-000000000003")
     );
     assert!(r.stdout.contains("WWN=0x5002538e40a1b2c3"));
+    // What file mode does not cover is said at enrollment.
+    assert!(
+        r.stdout
+            .contains("note: file mode compares the files as the Linux kernel"),
+        "{}",
+        r.stdout
+    );
     // Enrolling the same thing twice is refused.
     let r = m.run(&["enroll", boot]);
     assert_eq!(r.code, 2);
