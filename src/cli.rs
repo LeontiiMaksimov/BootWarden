@@ -263,7 +263,8 @@ EXAMPLES:
     ///
     /// Shows SHA-256 digests to compare with `sha256sum`. Read-only: neither
     /// the baseline nor the verification counter changes. Exit code 0 if
-    /// there is no difference, 1 if there is, 3 if it cannot be measured.
+    /// there is no difference, 1 if there is, 3 if it cannot be measured or
+    /// its disk is in use.
     Diff {
         /// Name of the target (see `bootwarden status`)
         target: String,
@@ -998,11 +999,14 @@ fn cmd_diff(ctx: &Context, target: &str) -> Result<i32> {
         out!("File digests are SHA-256, the same values `sha256sum` prints.");
     }
     print_report(&report, Detail::Full);
-    print_untrusted(&report.untrusted_reasons());
+    // Only what concerns this target: whether other disks are attached
+    // matters for the verdict on the machine (`verify`), not for a diff.
+    let untrusted = &report.targets[0].untrusted;
+    print_untrusted(untrusted);
     Ok(match &report.targets[0].verdict {
         Verdict::Match => {
             out!("No differences.");
-            if report.untrusted() {
+            if !untrusted.is_empty() {
                 EXIT_ERROR
             } else {
                 EXIT_MATCH

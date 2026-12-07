@@ -1176,3 +1176,43 @@ fn an_empty_store_variable_means_the_default_path() {
     assert_eq!(r.code, 4);
     assert!(r.stderr.contains("is a directory"), "{}", r.stderr);
 }
+
+impl Machine {
+    /// Add a second, unenrolled internal disk to the device list.
+    fn attach_second_disk(&self) {
+        let second = self.tmp.0.join("second.img");
+        fs::write(&second, vec![0u8; 1 << 20]).unwrap();
+        let json = fs::read_to_string(&self.lsblk).unwrap();
+        let extra = format!(
+            r#"{{"name":"sdb","kname":"sdb","path":"{}","maj:min":"8:16","type":"disk","size":1048576,"rm":false,"serial":"SECOND","tran":"sata"}}"#,
+            second.display()
+        );
+        let pos = json.rfind(']').unwrap();
+        fs::write(
+            &self.lsblk,
+            format!("{},\n  {extra}\n{}", json[..pos].trim_end(), &json[pos..]),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn an_unenrolled_disk_spoils_verify_but_not_a_diff_of_one_target() {
+    // One target enrolled: then a diff of it covers every enrolled target,
+    // which once made it judge the attached disks as well.
+    let m = Machine::new("second-disk");
+    m.init();
+    assert_eq!(m.run(&["enroll", m.boot.to_str().unwrap()]).code, 0);
+    m.attach_second_disk();
+    let r = m.run(&["verify"]);
+    assert_eq!(r.code, 3, "{}", r.all());
+    assert!(
+        r.stdout.contains("MATCH, BUT NOT TRUSTWORTHY"),
+        "{}",
+        r.stdout
+    );
+    let r = m.run(&["diff", "boot"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("No differences."));
+    assert!(!r.stdout.contains("NOT TRUSTWORTHY"), "{}", r.stdout);
+}
