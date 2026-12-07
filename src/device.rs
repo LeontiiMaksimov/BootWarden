@@ -117,6 +117,16 @@ fn str_field(obj: &serde_json::Map<String, Value>, name: &str) -> Option<String>
     }
 }
 
+/// A hardware identifier (WWN, serial number, model) with surrounding
+/// white space removed. Without udev, lsblk reads the serial number and
+/// model from sysfs, where NVMe and ATA pad them with spaces; udev trims
+/// them. Trimmed, the same disk reads the same with and without udev.
+fn id_field(obj: &serde_json::Map<String, Value>, name: &str) -> Option<String> {
+    str_field(obj, name)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// An unsigned integer field. Older lsblk prints numbers as strings.
 fn u64_field(obj: &serde_json::Map<String, Value>, name: &str) -> Result<Option<u64>> {
     match field(obj, name) {
@@ -214,9 +224,9 @@ fn parse_node(
         partlabel: str_field(obj, "partlabel"),
         pttype: str_field(obj, "pttype"),
         ptuuid: str_field(obj, "ptuuid").map(|s| s.to_ascii_lowercase()),
-        wwn: str_field(obj, "wwn"),
-        serial: str_field(obj, "serial"),
-        model: str_field(obj, "model"),
+        wwn: id_field(obj, "wwn"),
+        serial: id_field(obj, "serial"),
+        model: id_field(obj, "model"),
         tran: str_field(obj, "tran"),
         log_sec: u64_field(obj, "log-sec")?,
         probe_error: None,
@@ -502,21 +512,74 @@ impl DiskId {
         }
     }
 
+    /// The recorded WWN, trimmed (stores written before lsblk output was
+    /// trimmed may hold padded values).
+    fn wwn(&self) -> Option<&str> {
+        trimmed(&self.wwn)
+    }
+
+    /// The recorded serial number, trimmed.
+    fn serial(&self) -> Option<&str> {
+        trimmed(&self.serial)
+    }
+
     /// True if a WWN or serial number was recorded. Without one, a disk can
     /// only be recognised by data stored on the disk itself.
     pub fn has_hardware_id(&self) -> bool {
-        self.wwn.is_some() || self.serial.is_some()
+        self.wwn().is_some() || self.serial().is_some()
     }
 
     /// True if nothing at all was recorded.
     pub fn is_empty(&self) -> bool {
-        self.wwn.is_none() && self.serial.is_none() && self.ptuuid.is_none()
+        self.wwn().is_none() && self.serial().is_none() && self.ptuuid.is_none()
     }
 
     /// Does `dev` carry every hardware identifier that was recorded?
     pub fn hardware_matches(&self, dev: &BlockDevice) -> bool {
-        (self.wwn.is_none() || self.wwn == dev.wwn)
-            && (self.serial.is_none() || self.serial == dev.serial)
+        (self.wwn().is_none() || self.wwn() == trimmed(&dev.wwn))
+            && (self.serial().is_none() || self.serial() == trimmed(&dev.serial))
+    }
+
+    /// Whether `dev` could be the recorded disk with some of its hardware
+    /// identifiers not reported: every identifier it does report agrees, but
+    /// a recorded one is missing. lsblk takes the WWN (and for SATA and USB
+    /// disks the serial number) from the udev database, so a live system
+    /// without udev, or one where udev has not finished, reports less than
+    /// the one the target was enrolled with.
+    fn lacks_recorded_ids(&self, dev: &BlockDevice) -> bool {
+        let (wwn, serial) = (trimmed(&dev.wwn), trimmed(&dev.serial));
+        let missing = (self.wwn().is_some() && wwn.is_none())
+            || (self.serial().is_some() && serial.is_none());
+        let agree = (self.wwn().is_none() || wwn.is_none() || self.wwn() == wwn)
+            && (self.serial().is_none() || serial.is_none() || self.serial() == serial)
+            && (self.ptuuid.is_none() || dev.ptuuid.is_none() || self.ptuuid == dev.ptuuid);
+        missing && agree
+    }
+
+    /// An explanation to add to "not found" or "different disk" when a disk
+    /// in `devices` may be the recorded one with identifiers missing.
+    pub fn missing_ids_hint<'a>(
+        &self,
+        devices: impl IntoIterator<Item = &'a BlockDevice>,
+    ) -> Option<String> {
+        let d = devices
+            .into_iter()
+            .find(|d| d.is_top_level() && self.lacks_recorded_ids(d))?;
+        Some(format!(
+            ". {} may be that disk, but it reports no {} now. lsblk takes these from the udev \
+             database: if this live system does not run udev, or udev has not finished, they are \
+             missing. Verify with the live system you enrolled with, or wait for udev \
+             (`udevadm settle`) and verify again",
+            d.path.display(),
+            match (
+                self.wwn().is_some() && trimmed(&d.wwn).is_none(),
+                self.serial().is_some() && trimmed(&d.serial).is_none(),
+            ) {
+                (true, true) => "WWN and serial number",
+                (true, false) => "WWN",
+                _ => "serial number",
+            }
+        ))
     }
 
     /// Does `dev` match as the recorded whole disk? Hardware identifiers
@@ -532,10 +595,10 @@ impl DiskId {
     /// Short description for display.
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(w) = &self.wwn {
+        if let Some(w) = self.wwn() {
             parts.push(format!("WWN={}", crate::util::sanitize(w)));
         }
-        if let Some(s) = &self.serial {
+        if let Some(s) = self.serial() {
             parts.push(format!("serial={}", crate::util::sanitize(s)));
         }
         if !self.has_hardware_id()
@@ -568,6 +631,11 @@ impl DiskId {
             ptuuid: r.opt_string()?,
         })
     }
+}
+
+/// `value` without surrounding white space, or `None` if nothing is left.
+fn trimmed(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// How to find a target's device again. Recorded at enrollment.
@@ -701,7 +769,15 @@ impl Locator {
         match matches.len() {
             0 => Err(Error::new(
                 ErrorKind::NotFound,
-                format!("device not found ({})", self.describe()),
+                format!(
+                    "device not found ({}){}",
+                    self.describe(),
+                    if self.whole_disk {
+                        self.disk.missing_ids_hint(devices).unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                ),
             )),
             1 => {
                 let dev = matches[0];
@@ -713,12 +789,17 @@ impl Locator {
                             .map(|t| DiskId::of(t).describe())
                             .collect::<Vec<_>>()
                             .join("; ");
+                        let advice = match self.disk.missing_ids_hint(tops.iter().copied()) {
+                            Some(hint) => hint,
+                            None => ". If you replaced or cloned the disk, remove and re-enroll \
+                                     this target"
+                                .to_owned(),
+                        };
                         return Err(Error::new(
                             ErrorKind::Ambiguous,
                             format!(
                                 "{} was found, but on a different disk than at enrollment \
-                                 (expected {}, found {}). If you replaced or cloned the disk, \
-                                 remove and re-enroll this target",
+                                 (expected {}, found {}){advice}",
                                 dev.path.display(),
                                 self.disk.describe(),
                                 if found.is_empty() {
@@ -1238,6 +1319,70 @@ PART_ENTRY_TYPE=0FC63DAF-8483-4772-8E79-3D69D8477DE4\nPART_ENTRY_NUMBER=2\nnot a
         let e = loc.resolve(&moved).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Ambiguous);
         assert!(e.to_string().contains("different disk"));
+    }
+
+    /// lsblk output for one NVMe disk as a live system without udev shows
+    /// it (serial number and model padded with spaces from sysfs, no WWN)
+    /// and as the same system shows it with udev running. Taken from the
+    /// test VM (tests/vm).
+    fn nvme_seen_with_and_without_udev() -> (Vec<BlockDevice>, Vec<BlockDevice>) {
+        let without = r#"{"blockdevices":[{"name":"nvme0n1","kname":"nvme0n1","path":"/dev/nvme0n1","maj:min":"259:0","type":"disk","size":1073741824,"ro":false,"rm":false,"pttype":"gpt","ptuuid":"0d6f1a7e-35b5-4c5b-9e2b-6a0c1b0e4f11","wwn":null,"serial":"BWVM0NVME0001       ","model":"QEMU NVMe Ctrl                          ","tran":"nvme","children":[{"name":"nvme0n1p1","kname":"nvme0n1p1","path":"/dev/nvme0n1p1","maj:min":"259:1","type":"part","size":67108864,"ro":false,"rm":false,"fstype":"vfat","uuid":"1E5F-2A3B","partuuid":"7b1d6a3c-2e44-4f0a-8c1b-1f7e0b2d3a01","pttype":"gpt","ptuuid":"0d6f1a7e-35b5-4c5b-9e2b-6a0c1b0e4f11","wwn":null,"serial":null,"model":null}]}]}"#;
+        let wwn = "nvme.1b36-4257564d304e564d4530303031-51454d55204e564d65204374726c-00000001";
+        let with = without
+            .replace(r#""wwn":null"#, &format!(r#""wwn":"{wwn}""#))
+            .replace("BWVM0NVME0001       ", "BWVM0NVME0001")
+            .replace("QEMU NVMe Ctrl                          ", "QEMU NVMe Ctrl");
+        (
+            parse_lsblk_json(without).unwrap(),
+            parse_lsblk_json(&with).unwrap(),
+        )
+    }
+
+    #[test]
+    fn disk_identity_does_not_depend_on_udev() {
+        let (without, with) = nvme_seen_with_and_without_udev();
+        assert_eq!(without[0].serial.as_deref(), Some("BWVM0NVME0001"));
+        assert_eq!(without[0].model.as_deref(), Some("QEMU NVMe Ctrl"));
+        // Enrolled without udev: found with and without udev.
+        for idx in [0, 1] {
+            let loc = Locator::for_device(&without, &without[idx]).unwrap();
+            assert!(loc.disk.has_hardware_id());
+            assert_eq!(loc.resolve(&without).unwrap().kname, without[idx].kname);
+            assert_eq!(loc.resolve(&with).unwrap().kname, without[idx].kname);
+        }
+        // Stores written before the values were trimmed hold padded ones.
+        let mut old = Locator::for_device(&without, &without[1]).unwrap();
+        old.disk.serial = Some("BWVM0NVME0001       ".into());
+        assert_eq!(old.resolve(&with).unwrap().kname, "nvme0n1p1");
+        assert!(old.disk.describe().contains("serial=BWVM0NVME0001 model="));
+        let mut old_disk = Locator::for_device(&without, &without[0]).unwrap();
+        old_disk.disk.serial = Some("BWVM0NVME0001       ".into());
+        assert_eq!(old_disk.resolve(&with).unwrap().kname, "nvme0n1");
+    }
+
+    #[test]
+    fn a_wwn_missing_without_udev_is_still_an_error_but_explained() {
+        let (without, with) = nvme_seen_with_and_without_udev();
+        let disk = Locator::for_device(&with, &with[0]).unwrap();
+        let part = Locator::for_device(&with, &with[1]).unwrap();
+        assert!(disk.disk.wwn.is_some());
+        // Enrolled with udev, verified without: the WWN cannot be
+        // confirmed, so the targets stay errors, with the likely cause.
+        let e = disk.resolve(&without).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.to_string().contains("reports no WWN now"), "{e}");
+        assert!(e.to_string().contains("udev"), "{e}");
+        let e = part.resolve(&without).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Ambiguous);
+        assert!(e.to_string().contains("udev"), "{e}");
+        // A disk with another serial number gets no such hint.
+        let mut other = without.clone();
+        other[0].serial = Some("SOMETHING-ELSE".into());
+        let e = part.resolve(&other).unwrap_err();
+        assert!(!e.to_string().contains("udev"), "{e}");
+        assert!(e.to_string().contains("re-enroll"), "{e}");
+        let e = disk.resolve(&other).unwrap_err();
+        assert!(!e.to_string().contains("udev"), "{e}");
     }
 
     #[test]

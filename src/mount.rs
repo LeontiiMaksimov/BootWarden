@@ -583,6 +583,62 @@ mod tests {
         result.unwrap();
     }
 
+    /// xfs mounts read-only with `norecovery` and is walked. Needs root,
+    /// mkfs.xfs and a free loop device: `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs root, mkfs.xfs and loop devices"]
+    fn real_loop_mount_xfs_is_read_only() {
+        use crate::system::{LinuxSystem, System};
+        use crate::testutil::TempDir;
+        use std::process::Command;
+        let have = |p: &str| {
+            Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !nix::unistd::geteuid().is_root() || !have("mkfs.xfs") {
+            eprintln!("skipping: needs root and mkfs.xfs");
+            return;
+        }
+        let t = TempDir::new("xfs");
+        let img = t.path().join("fs.img");
+        fs::File::create(&img).unwrap().set_len(300 << 20).unwrap();
+        assert!(
+            Command::new("mkfs.xfs")
+                .args(["-q", "-f"])
+                .arg(&img)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = Command::new("losetup")
+            .args(["-f", "--show"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup failed");
+        let loopdev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let result = std::panic::catch_unwind(|| {
+            let listing = crate::system::Listing::take(&LinuxSystem).unwrap();
+            let dev = listing
+                .devices
+                .iter()
+                .find(|d| d.path == Path::new(&loopdev))
+                .unwrap()
+                .clone();
+            assert_eq!(dev.fstype.as_deref(), Some("xfs"));
+            let tree = LinuxSystem.mount_readonly(&dev, "xfs").unwrap();
+            let root = tree.root().to_path_buf();
+            assert!(fs::write(root.join("x"), b"x").is_err(), "xfs mount not ro");
+            let base = root.parent().unwrap().to_path_buf();
+            tree.close().unwrap();
+            assert!(!base.exists(), "private directory left behind");
+        });
+        let _ = Command::new("losetup").arg("-d").arg(&loopdev).status();
+        result.unwrap();
+    }
+
     /// A partition table planted in the unused boot sector of a filesystem
     /// makes file mode refuse the filesystem before mounting it.
     /// Needs root, mkfs.ext4 and a free loop device.
