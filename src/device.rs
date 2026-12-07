@@ -289,6 +289,9 @@ pub enum Probe {
     Nothing,
     /// Several conflicting signatures (blkid exit code 8).
     Ambivalent,
+    /// The probe could not be done (blkid missing, I/O error, unexpected
+    /// exit). The reason is kept for display.
+    Failed(String),
 }
 
 impl BlockDevice {
@@ -296,7 +299,18 @@ impl BlockDevice {
     /// a direct probe. The probe reads the device itself, so it takes
     /// precedence over whatever lsblk learned from the udev database (which
     /// is empty on systems without udev and can be stale elsewhere).
+    ///
+    /// A failed probe keeps lsblk's values for display and for finding the
+    /// device, but marks the content as unconfirmed so that file mode
+    /// refuses it.
     pub fn apply_probe(&mut self, probe: &Probe) {
+        if let Probe::Failed(reason) = probe {
+            self.probe_error = Some(format!(
+                "its content could not be probed directly ({reason}), so the filesystem type \
+                 and UUID reported by lsblk are unconfirmed"
+            ));
+            return;
+        }
         self.fstype = None;
         self.uuid = None;
         self.label = None;
@@ -304,7 +318,7 @@ impl BlockDevice {
         self.ptuuid = None;
         self.probe_error = None;
         match probe {
-            Probe::Nothing => {}
+            Probe::Nothing | Probe::Failed(_) => {}
             Probe::Ambivalent => {
                 self.probe_error = Some(
                     "the device carries several conflicting filesystem signatures; \

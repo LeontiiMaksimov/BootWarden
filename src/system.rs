@@ -154,9 +154,9 @@ impl System for LinuxSystem {
 /// the udev database, which does not exist on systems without udev; the
 /// direct probe always reads the device.
 ///
-/// If `blkid` cannot be run at all, lsblk's values are kept. If a single
-/// probe fails for another reason (I/O error, permission), that device keeps
-/// lsblk's values; reading it later fails loudly anyway.
+/// If the probe cannot be done for a device (blkid missing, I/O error,
+/// unexpected exit status), lsblk's values are kept but marked as
+/// unconfirmed, and file mode refuses that device.
 fn probe_devices(devices: &mut [BlockDevice]) {
     let path = std::env::var_os("PATH")
         .filter(|p| !p.is_empty())
@@ -173,22 +173,29 @@ fn probe_devices(devices: &mut [BlockDevice]) {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output();
-        let out = match out {
-            Ok(o) => o,
-            // blkid is not installed: nothing more to learn for any device.
-            Err(_) => return,
-        };
-        match out.status.code() {
-            Some(0) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                dev.apply_probe(&device::Probe::Found(device::parse_blkid_export(&text)));
-            }
-            // Exit code 2 means "nothing found" when blkid printed no error;
-            // with an error message the probe itself failed.
-            Some(2) if out.stderr.is_empty() => dev.apply_probe(&device::Probe::Nothing),
-            Some(8) => dev.apply_probe(&device::Probe::Ambivalent),
-            _ => {}
-        }
+        dev.apply_probe(&probe_outcome(out));
+    }
+}
+
+/// Interpret the result of running `blkid -p -o export` on one device.
+fn probe_outcome(out: std::io::Result<std::process::Output>) -> device::Probe {
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return device::Probe::Failed(format!("cannot run blkid: {e}")),
+    };
+    match out.status.code() {
+        Some(0) => device::Probe::Found(device::parse_blkid_export(&String::from_utf8_lossy(
+            &out.stdout,
+        ))),
+        // Exit code 2 means "nothing found" when blkid printed no error;
+        // with an error message the probe itself failed.
+        Some(2) if out.stderr.is_empty() => device::Probe::Nothing,
+        Some(8) => device::Probe::Ambivalent,
+        _ => device::Probe::Failed(format!(
+            "blkid failed ({}): {}",
+            out.status,
+            crate::util::sanitize(String::from_utf8_lossy(&out.stderr).trim())
+        )),
     }
 }
 
@@ -416,6 +423,57 @@ mod tests {
             ..Default::default()
         };
         assert!(LinuxSystem.open_device(&missing).is_err());
+    }
+
+    #[test]
+    fn blkid_outcomes_and_failures_are_never_silently_ignored() {
+        use crate::device::Probe;
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, stdout: &str, stderr: &str| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        assert_eq!(
+            probe_outcome(out(0, "TYPE=ext4\nUUID=u\n", "")),
+            Probe::Found(vec![
+                ("TYPE".into(), "ext4".into()),
+                ("UUID".into(), "u".into())
+            ])
+        );
+        assert_eq!(probe_outcome(out(2, "", "")), Probe::Nothing);
+        assert_eq!(probe_outcome(out(8, "", "")), Probe::Ambivalent);
+        // Failures: an error message with exit code 2, other exit codes, a
+        // signal, and a missing program.
+        let failures = [
+            probe_outcome(out(2, "", "error: /dev/sdz: No medium found")),
+            probe_outcome(out(4, "", "")),
+            probe_outcome(Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(9),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })),
+            probe_outcome(Err(std::io::Error::from(std::io::ErrorKind::NotFound))),
+        ];
+        for f in failures {
+            let Probe::Failed(reason) = &f else {
+                panic!("expected a failed probe, got {f:?}");
+            };
+            // A device whose probe failed keeps lsblk's view but is refused
+            // in file mode.
+            let mut dev = BlockDevice {
+                fstype: Some("ext4".into()),
+                uuid: Some("u".into()),
+                partuuid: Some("p".into()),
+                ..Default::default()
+            };
+            dev.apply_probe(&f);
+            assert_eq!(dev.fstype.as_deref(), Some("ext4"));
+            assert_eq!(dev.partuuid.as_deref(), Some("p"));
+            assert!(dev.probe_error.as_ref().unwrap().contains(reason.as_str()));
+        }
     }
 
     #[test]

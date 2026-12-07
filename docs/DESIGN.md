@@ -202,7 +202,10 @@ filesystem information from the udev database, which may be missing on a
 minimal live system and is not authoritative, every device is also probed
 directly with `blkid -p -o export`, and the direct result replaces the
 content fields. If `blkid` reports conflicting signatures on a device,
-file mode is refused for it.
+file mode is refused for it. If the direct probe cannot be done (`blkid`
+is missing, cannot read the device, or exits with an unexpected status),
+lsblk's values are kept for finding the device, but file mode is refused
+for it too: its filesystem type and UUID are unconfirmed.
 
 Between listing and opening, a device name could be reassigned. Before
 reading, the device number of the opened node is compared with the one
