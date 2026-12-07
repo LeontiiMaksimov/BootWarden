@@ -78,7 +78,9 @@ Read this before you rely on a `MATCH`.
   kernel documentation and are untested. A mount that fails is an error; there is
   no fallback to weaker options.
 - **LUKS.** The header parsers were tested against synthetic headers built
-  by the test suite, not against headers written by `cryptsetup`.
+  by the test suite, and against default LUKS1 and LUKS2 headers written by
+  cryptsetup 2.7 on loop devices (the measured region ended exactly at the
+  data offset, and adding a keyslot was reported as a mismatch).
 - **UEFI variables** were tested against a directory of fake variables
   only.
 - **FAT file names** depend on the kernel's code page settings. Enroll and

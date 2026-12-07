@@ -564,8 +564,9 @@ variable names.
 ## 10. Known weak points
 
 - Only ext4 and btrfs mounting were exercised against a real kernel (a
-  loop device in a container). Other filesystem types, real disks, real
-  LUKS headers and real efivarfs were not.
+  loop device in a container), and LUKS1 and LUKS2 headers written by
+  cryptsetup 2.7 with default settings. Other filesystem types, real
+  disks and real efivarfs were not.
 - Identification relies on identifiers the disk reports about itself.
   A disk whose firmware lies is outside what software can check.
 - `blockdev --setro` is a separate step from `mount`; a kernel that
