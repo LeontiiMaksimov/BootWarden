@@ -283,13 +283,25 @@ mod tests {
     /// Run [`read_raw_line`] on a pseudo-terminal fed with `keys`.
     fn raw_line_from(keys: &[u8], echo: bool) -> (Result<Zeroizing<Vec<u8>>>, Vec<u8>) {
         let pty = nix::pty::openpty(None, None).expect("openpty");
-        let mut master = File::from(pty.master);
+        let master = File::from(pty.master);
         let slave = File::from(pty.slave);
-        master.write_all(keys).unwrap();
+        // The reader discards typeahead when it switches the terminal mode
+        // (TCSAFLUSH), so the keys are typed a moment after it starts.
+        let mut typist = master.try_clone().unwrap();
+        let keys = keys.to_vec();
+        let typing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            typist.write_all(&keys).unwrap();
+        });
         let result = read_raw_line(slave, "> ", echo, "cancelled");
-        let mut shown = vec![0u8; 256];
-        let n = nix::unistd::read(&master, &mut shown).unwrap_or(0);
-        shown.truncate(n);
+        typing.join().unwrap();
+        // Everything the reader wrote; the slave side is closed by now, so
+        // reading ends with an error once the output is drained.
+        let mut shown = Vec::new();
+        let mut chunk = [0u8; 256];
+        while let Ok(n @ 1..) = nix::unistd::read(&master, &mut chunk) {
+            shown.extend_from_slice(&chunk[..n]);
+        }
         (result, shown)
     }
 
