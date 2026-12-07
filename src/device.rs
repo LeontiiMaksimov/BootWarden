@@ -760,7 +760,9 @@ impl Locator {
             n => Err(Error::new(
                 ErrorKind::Ambiguous,
                 format!(
-                    "{n} devices match ({}): {}. Refusing to pick one",
+                    "{n} devices match ({}): {}. Refusing to pick one. Is a copy of the disk \
+                     (a clone or a backup) attached? Disconnect every disk except the one under \
+                     test and verify again",
                     self.describe(),
                     matches
                         .iter()
@@ -1155,9 +1157,11 @@ PART_ENTRY_TYPE=0FC63DAF-8483-4772-8E79-3D69D8477DE4\nPART_ENTRY_NUMBER=2\nnot a
         // An attacker-supplied USB stick carrying a partition with the same
         // PARTUUID.
         with_clone[6].partuuid = d[1].partuuid.clone();
-        assert_eq!(
-            loc.resolve(&with_clone).unwrap_err().kind(),
-            ErrorKind::Ambiguous
+        let e = loc.resolve(&with_clone).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Ambiguous);
+        assert!(
+            e.to_string().contains("Disconnect every disk except"),
+            "{e}"
         );
     }
 
