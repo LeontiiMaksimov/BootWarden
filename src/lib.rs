@@ -15,13 +15,19 @@
 pub mod codec;
 pub mod device;
 pub mod diff;
+pub mod efivars;
 pub mod error;
 pub mod layout;
 pub mod manifest;
+pub mod measure;
 pub mod model;
+pub mod mount;
+pub mod ops;
 pub mod raw;
 pub mod store;
+pub mod system;
 pub mod util;
+pub mod verify;
 
 #[cfg(test)]
 pub(crate) mod testutil;

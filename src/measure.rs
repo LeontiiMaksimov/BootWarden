@@ -1,0 +1,274 @@
+//! Measuring a target through the [`System`] boundary.
+
+use crate::device::{self, BlockDevice, MountEntry, SUPPORTED_FILESYSTEMS};
+use crate::error::{Error, ErrorKind, Result};
+use crate::layout::{self, RawPlan};
+use crate::manifest::{WalkOptions, walk_tree};
+use crate::model::{Measurement, Target, TargetKind};
+use crate::raw::{self, RawMeasurement};
+use crate::system::System;
+use std::sync::atomic::AtomicBool;
+
+/// Everything a measurement needs.
+pub struct MeasureCtx<'a> {
+    pub sys: &'a dyn System,
+    pub devices: &'a [BlockDevice],
+    pub mounts: &'a [MountEntry],
+    /// Called with (bytes done, bytes total).
+    pub progress: &'a (dyn Fn(u64, u64) + Sync),
+    pub cancel: &'a AtomicBool,
+}
+
+/// A completed measurement plus things the user should be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Measured {
+    pub measurement: Measurement,
+    /// Notes about how the measurement was taken (not trust problems).
+    pub warnings: Vec<String>,
+}
+
+/// Result of measuring for verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyMeasurement {
+    /// The target was measured completely.
+    Measured(Measured),
+    /// The device changed size so that the baseline's region can no longer
+    /// be read at the same place. This is a definite difference.
+    SizeChanged { old: u64, new: u64 },
+}
+
+fn mount_point_list(mounts: &[&MountEntry]) -> String {
+    mounts
+        .iter()
+        .map(|m| crate::util::escape_bytes(&m.mount_point))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
+    if let Some(reason) = &dev.probe_error {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{}: {reason}. Refusing file mode; inspect the device, or use a raw target",
+                dev.path.display()
+            ),
+        ));
+    }
+    let fstype = dev.fstype.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            format!("no filesystem detected on {}", dev.path.display()),
+        )
+    })?;
+    if !SUPPORTED_FILESYSTEMS.contains(&fstype) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "filesystem type '{}' on {} is not supported in file mode (supported: {}); \
+                 use a raw target instead",
+                crate::util::sanitize(fstype),
+                dev.path.display(),
+                SUPPORTED_FILESYSTEMS.join(", ")
+            ),
+        ));
+    }
+    let fs_uuid = dev.uuid.clone().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Unsupported,
+            format!("filesystem on {} has no UUID", dev.path.display()),
+        )
+    })?;
+
+    let mut warnings = Vec::new();
+    let existing = device::mounts_of(dev, ctx.mounts);
+    let writable: Vec<&MountEntry> = existing
+        .iter()
+        .copied()
+        .filter(|m| m.superblock_writable())
+        .collect();
+    if !writable.is_empty() {
+        return Err(Error::new(
+            ErrorKind::Mount,
+            format!(
+                "{} is mounted read-write at {}. It cannot be measured safely while something \
+                 may be writing to it. Run BootWarden from the live USB, not from the system \
+                 installed on this disk",
+                dev.path.display(),
+                mount_point_list(&writable)
+            ),
+        ));
+    }
+    if !existing.is_empty() {
+        warnings.push(format!(
+            "{} was already mounted read-only at {}; whoever mounted it may have replayed its journal",
+            dev.path.display(),
+            mount_point_list(&existing)
+        ));
+    }
+
+    let tree = ctx.sys.mount_readonly(dev, fstype)?;
+    warnings.extend(tree.warnings());
+    let walked = walk_tree(
+        tree.root(),
+        WalkOptions {
+            same_device: tree.same_device(),
+        },
+        ctx.progress,
+        ctx.cancel,
+    );
+    let closed = tree.close();
+    let manifest = walked?;
+    if let Err(e) = closed {
+        warnings.push(format!("cleanup after measuring was incomplete: {e}"));
+    }
+    Ok(Measured {
+        measurement: Measurement::Files {
+            fstype: fstype.to_owned(),
+            fs_uuid,
+            manifest,
+        },
+        warnings,
+    })
+}
+
+/// Derive the region to measure from the device's current content.
+fn fresh_plan(
+    kind: TargetKind,
+    f: &mut std::fs::File,
+    size: u64,
+    dev: &BlockDevice,
+) -> Result<RawPlan> {
+    match kind {
+        TargetKind::Raw => layout::plan_whole(size),
+        TargetKind::DiskHead => layout::plan_disk_head(f, size, dev.log_sec),
+        TargetKind::BackupGpt => layout::plan_backup_gpt(f, size, dev.log_sec),
+        TargetKind::LuksHeader => layout::plan_luks_header(f, size),
+        TargetKind::Files | TargetKind::EfiVars => {
+            Err(Error::new(ErrorKind::Usage, "not a raw target kind"))
+        }
+    }
+}
+
+fn measure_raw_fresh(
+    ctx: &MeasureCtx<'_>,
+    kind: TargetKind,
+    dev: &BlockDevice,
+) -> Result<Measured> {
+    if kind.needs_whole_disk() && !dev.is_top_level() {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            format!(
+                "a {} target needs a whole disk, but {} is a partition or mapped device",
+                kind.name(),
+                dev.path.display()
+            ),
+        ));
+    }
+    let mut f = ctx.sys.open_device(dev)?;
+    let size = raw::device_size(&mut f)?;
+    let plan = fresh_plan(kind, &mut f, size, dev)
+        .map_err(|e| e.context(format!("{}", dev.path.display())))?;
+    let m = raw::measure_raw(&mut f, &plan, ctx.progress, ctx.cancel)?;
+    Ok(Measured {
+        measurement: Measurement::Raw(m),
+        warnings: Vec::new(),
+    })
+}
+
+fn measure_raw_against(
+    ctx: &MeasureCtx<'_>,
+    kind: TargetKind,
+    dev: &BlockDevice,
+    baseline: &RawMeasurement,
+) -> Result<VerifyMeasurement> {
+    let mut f = ctx.sys.open_device(dev)?;
+    let size = raw::device_size(&mut f)?;
+    let plan = baseline.plan();
+    if size != baseline.device_size {
+        // The backup GPT is anchored to the end of the disk, so any size
+        // change moves it. For the other kinds the region can still be read
+        // if it fits; the size difference itself is then part of the diff.
+        let fits = plan
+            .offset
+            .checked_add(plan.length)
+            .is_some_and(|end| end <= size);
+        if kind == TargetKind::BackupGpt || !fits {
+            return Ok(VerifyMeasurement::SizeChanged {
+                old: baseline.device_size,
+                new: size,
+            });
+        }
+    }
+    let m = raw::measure_raw(&mut f, &plan, ctx.progress, ctx.cancel)?;
+    Ok(VerifyMeasurement::Measured(Measured {
+        measurement: Measurement::Raw(m),
+        warnings: Vec::new(),
+    }))
+}
+
+fn measure_efi(ctx: &MeasureCtx<'_>) -> Result<Measured> {
+    let dir = ctx.sys.efivars_dir().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Measure,
+            "UEFI variables are not available: this system was not booted in UEFI mode, \
+             or efivarfs is not mounted",
+        )
+    })?;
+    Ok(Measured {
+        measurement: Measurement::EfiVars {
+            manifest: crate::efivars::measure_efivars(&dir)?,
+        },
+        warnings: Vec::new(),
+    })
+}
+
+/// Take a new measurement of `dev` as a target of `kind`, deciding the
+/// region to read from the device's current content. Used when enrolling
+/// and when preparing a new baseline.
+pub fn measure_fresh(
+    ctx: &MeasureCtx<'_>,
+    kind: TargetKind,
+    dev: Option<&BlockDevice>,
+) -> Result<Measured> {
+    let need_dev = || {
+        dev.ok_or_else(|| {
+            Error::new(
+                ErrorKind::Usage,
+                format!("a {} target needs a device", kind.name()),
+            )
+        })
+    };
+    match kind {
+        TargetKind::Files => measure_files(ctx, need_dev()?),
+        TargetKind::EfiVars => measure_efi(ctx),
+        _ => measure_raw_fresh(ctx, kind, need_dev()?),
+    }
+}
+
+/// Find the device of a target. `None` for targets without a device.
+pub fn resolve_target<'a>(
+    devices: &'a [BlockDevice],
+    target: &Target,
+) -> Result<Option<&'a BlockDevice>> {
+    if target.kind == TargetKind::EfiVars {
+        return Ok(None);
+    }
+    target.locator.resolve(devices).map(Some)
+}
+
+/// Measure a target the same way its baseline was measured.
+pub fn measure_for_verify(ctx: &MeasureCtx<'_>, target: &Target) -> Result<VerifyMeasurement> {
+    let dev = resolve_target(ctx.devices, target)?;
+    match (&target.baseline, dev) {
+        (Measurement::Files { .. }, Some(dev)) => {
+            measure_files(ctx, dev).map(VerifyMeasurement::Measured)
+        }
+        (Measurement::Raw(base), Some(dev)) => measure_raw_against(ctx, target.kind, dev, base),
+        (Measurement::EfiVars { .. }, None) => measure_efi(ctx).map(VerifyMeasurement::Measured),
+        _ => Err(Error::new(
+            ErrorKind::Measure,
+            "target and baseline are inconsistent",
+        )),
+    }
+}

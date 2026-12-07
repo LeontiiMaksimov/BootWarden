@@ -1,0 +1,603 @@
+//! Operations shared by the command line and the interactive interface:
+//! suggesting what to enroll, preparing an enrollment and preparing a new
+//! baseline.
+//!
+//! "Preparing" measures but does not store anything. The caller shows the
+//! result to the user, asks for confirmation where required, and then hands
+//! the very same measurement to [`crate::model::StoreData`], so that what was
+//! reviewed is what gets stored.
+
+use crate::device::{
+    self, BlockDevice, Locator, MountEntry, PARTTYPE_BIOS_BOOT, PARTTYPE_ESP, PARTTYPE_XBOOTLDR,
+    SUPPORTED_FILESYSTEMS,
+};
+use crate::error::{Error, ErrorKind, Result};
+use crate::measure::{MeasureCtx, measure_fresh, resolve_target};
+use crate::model::{Measurement, Target, TargetKind};
+use crate::system::System;
+use crate::verify::{Diff, compare, disk_in_use_reasons};
+use std::sync::atomic::AtomicBool;
+
+/// Filesystems up to this size are suggested as "probably /boot".
+const SMALL_FS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Something that could be enrolled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// Kernel name of the device, `None` for UEFI variables.
+    pub kname: Option<String>,
+    pub kind: TargetKind,
+    /// True if enrolling this is suggested for a typical setup.
+    pub recommended: bool,
+    /// Why it is listed.
+    pub reason: String,
+    /// Name proposed for the target.
+    pub suggested_name: String,
+}
+
+fn is_removable(devices: &[BlockDevice], dev: &BlockDevice) -> bool {
+    device::top_level_of(devices, dev)
+        .iter()
+        .any(|t| t.removable || t.tran.as_deref() == Some("usb"))
+}
+
+fn name_from_label(dev: &BlockDevice, fallback: &str) -> String {
+    dev.label
+        .as_deref()
+        .or(dev.partlabel.as_deref())
+        .filter(|l| l.chars().any(|c| c.is_ascii_alphanumeric()))
+        .map(|l| l.to_ascii_lowercase())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// The kind a device would be enrolled as when the user does not say.
+pub fn default_kind(dev: &BlockDevice) -> Result<TargetKind> {
+    if dev.parttype.as_deref() == Some(PARTTYPE_BIOS_BOOT) {
+        return Ok(TargetKind::Raw);
+    }
+    match dev.fstype.as_deref() {
+        Some("crypto_LUKS") => Ok(TargetKind::LuksHeader),
+        Some(fs) if SUPPORTED_FILESYSTEMS.contains(&fs) => Ok(TargetKind::Files),
+        _ if dev.is_top_level() => Err(Error::new(
+            ErrorKind::Usage,
+            format!(
+                "{} is a whole disk: choose --kind disk-head or --kind backup-gpt, \
+                 or use --recommended to enroll everything suggested on it",
+                dev.path.display()
+            ),
+        )),
+        Some(fs) => Err(Error::new(
+            ErrorKind::Usage,
+            format!(
+                "{} holds '{}', which has no default kind; choose --kind raw to measure every byte",
+                dev.path.display(),
+                crate::util::sanitize(fs)
+            ),
+        )),
+        None => Err(Error::new(
+            ErrorKind::Usage,
+            format!(
+                "{} has no recognised content; choose --kind raw to measure every byte",
+                dev.path.display()
+            ),
+        )),
+    }
+}
+
+/// List what could be enrolled on this machine, most relevant first within
+/// each disk. Removable disks are listed but never recommended (the live USB
+/// itself is not a target).
+pub fn candidates(devices: &[BlockDevice], efivars_available: bool) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for top in devices.iter().filter(|d| d.is_top_level()) {
+        if !matches!(top.dev_type.as_str(), "disk" | "loop") || top.size == 0 {
+            continue;
+        }
+        let removable = is_removable(devices, top);
+        let rec = |wanted: bool| wanted && !removable;
+        if top.pttype.is_some() {
+            out.push(Candidate {
+                kname: Some(top.kname.clone()),
+                kind: TargetKind::DiskHead,
+                recommended: rec(true),
+                reason: "MBR boot code, partition table and the gap before the first partition"
+                    .to_owned(),
+                suggested_name: format!("{}-head", top.kname),
+            });
+        }
+        if top.pttype.as_deref() == Some("gpt") {
+            out.push(Candidate {
+                kname: Some(top.kname.clone()),
+                kind: TargetKind::BackupGpt,
+                recommended: rec(true),
+                reason: "backup partition table at the end of the disk".to_owned(),
+                suggested_name: format!("{}-backup-gpt", top.kname),
+            });
+        }
+        for dev in device::subtree_of(devices, top) {
+            let is_part = dev.dev_type == "part";
+            let whole_with_content = dev.kname == top.kname && dev.pttype.is_none();
+            if !is_part && !whole_with_content {
+                continue;
+            }
+            let fstype = dev.fstype.as_deref();
+            let parttype = dev.parttype.as_deref();
+            if parttype == Some(PARTTYPE_BIOS_BOOT) {
+                out.push(Candidate {
+                    kname: Some(dev.kname.clone()),
+                    kind: TargetKind::Raw,
+                    recommended: rec(true),
+                    reason: "BIOS boot partition (bootloader core image)".to_owned(),
+                    suggested_name: "bios-boot".to_owned(),
+                });
+                continue;
+            }
+            if fstype == Some("crypto_LUKS") {
+                out.push(Candidate {
+                    kname: Some(dev.kname.clone()),
+                    kind: TargetKind::LuksHeader,
+                    recommended: rec(true),
+                    reason: "LUKS header and keyslots".to_owned(),
+                    suggested_name: format!("{}-luks-header", dev.kname),
+                });
+                continue;
+            }
+            if let Some(fs) = fstype.filter(|fs| SUPPORTED_FILESYSTEMS.contains(fs))
+                && dev.uuid.is_some()
+            {
+                let (recommended, reason, name) = if parttype == Some(PARTTYPE_ESP) {
+                    (true, "EFI system partition".to_owned(), "esp".to_owned())
+                } else if parttype == Some(PARTTYPE_XBOOTLDR) {
+                    (
+                        true,
+                        "extended boot loader partition".to_owned(),
+                        "boot".to_owned(),
+                    )
+                } else if dev.size <= SMALL_FS_BYTES {
+                    (
+                        true,
+                        format!(
+                            "small {} filesystem, probably /boot",
+                            crate::util::sanitize(fs)
+                        ),
+                        name_from_label(dev, "boot"),
+                    )
+                } else {
+                    (
+                        false,
+                        format!("{} filesystem", crate::util::sanitize(fs)),
+                        name_from_label(dev, &dev.kname),
+                    )
+                };
+                out.push(Candidate {
+                    kname: Some(dev.kname.clone()),
+                    kind: TargetKind::Files,
+                    recommended: rec(recommended),
+                    reason,
+                    suggested_name: name,
+                });
+            }
+            if is_part && dev.size <= SMALL_FS_BYTES && dev.size > 0 {
+                out.push(Candidate {
+                    kname: Some(dev.kname.clone()),
+                    kind: TargetKind::Raw,
+                    recommended: false,
+                    reason: "every byte of the partition (strict; changes on any read-write mount)"
+                        .to_owned(),
+                    suggested_name: format!("{}-raw", dev.kname),
+                });
+            }
+        }
+    }
+    if efivars_available {
+        out.push(Candidate {
+            kname: None,
+            kind: TargetKind::EfiVars,
+            recommended: false,
+            reason: "UEFI boot entries and Secure Boot state (noisy; read the documentation first)"
+                .to_owned(),
+            suggested_name: "efivars".to_owned(),
+        });
+    }
+    out
+}
+
+/// A measured, not yet stored enrollment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prepared {
+    pub suggested_name: String,
+    pub kind: TargetKind,
+    pub locator: Locator,
+    pub description: String,
+    pub measurement: Measurement,
+    /// Things the user should know before relying on this target.
+    pub warnings: Vec<String>,
+    /// Reasons the environment the baseline was taken in cannot be trusted.
+    pub untrusted: Vec<String>,
+}
+
+fn suggested_name(devices: &[BlockDevice], dev: Option<&BlockDevice>, kind: TargetKind) -> String {
+    let efivars_available = dev.is_none();
+    candidates(devices, efivars_available)
+        .into_iter()
+        .find(|c| c.kind == kind && c.kname.as_deref() == dev.map(|d| d.kname.as_str()))
+        .map(|c| c.suggested_name)
+        .unwrap_or_else(|| match dev {
+            Some(d) => format!("{}-{}", d.kname, kind.name()),
+            None => kind.name().to_owned(),
+        })
+}
+
+/// Measure a device (already looked up) for enrollment as `kind`.
+pub fn prepare_enroll_on(
+    sys: &dyn System,
+    devices: &[BlockDevice],
+    mounts: &[MountEntry],
+    dev: Option<&BlockDevice>,
+    kind: TargetKind,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    cancel: &AtomicBool,
+) -> Result<Prepared> {
+    let mut warnings = Vec::new();
+    let mut untrusted = Vec::new();
+    let (locator, description) = match (kind, dev) {
+        (TargetKind::EfiVars, None) => (
+            Locator::default(),
+            "UEFI variables of this machine".to_owned(),
+        ),
+        (TargetKind::EfiVars, Some(_)) => {
+            return Err(Error::new(
+                ErrorKind::Usage,
+                "an efivars target takes no device",
+            ));
+        }
+        (_, None) => {
+            return Err(Error::new(
+                ErrorKind::Usage,
+                format!("a {} target needs a device", kind.name()),
+            ));
+        }
+        (_, Some(dev)) => {
+            if kind.needs_whole_disk() && !dev.is_top_level() {
+                return Err(Error::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "a {} target needs a whole disk, but {} is not one",
+                        kind.name(),
+                        dev.path.display()
+                    ),
+                ));
+            }
+            let mut locator = Locator::for_device(devices, dev)?;
+            if kind.needs_whole_disk() {
+                // Disk-level targets are found by the disk's identity alone.
+                locator.fs_uuid = None;
+            }
+            warnings.extend(locator.weakness_notes());
+            untrusted = disk_in_use_reasons(devices, mounts, dev);
+            if kind == TargetKind::Raw
+                && dev
+                    .fstype
+                    .as_deref()
+                    .is_some_and(|fs| SUPPORTED_FILESYSTEMS.contains(&fs))
+            {
+                warnings.push(
+                    "raw mode on a filesystem: any read-write mount (every normal boot, for /boot \
+                     on ext4) changes the content and will show as a mismatch"
+                        .to_owned(),
+                );
+            }
+            (locator, dev.describe())
+        }
+    };
+    let ctx = MeasureCtx {
+        sys,
+        devices,
+        mounts,
+        progress,
+        cancel,
+    };
+    let measured = measure_fresh(&ctx, kind, dev)?;
+    warnings.extend(measured.warnings);
+    Ok(Prepared {
+        suggested_name: suggested_name(devices, dev, kind),
+        kind,
+        locator,
+        description,
+        measurement: measured.measurement,
+        warnings,
+        untrusted,
+    })
+}
+
+/// Look up a device by user specification and measure it for enrollment.
+pub fn prepare_enroll(
+    sys: &dyn System,
+    spec: Option<&str>,
+    kind: TargetKind,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    cancel: &AtomicBool,
+) -> Result<Prepared> {
+    let devices = sys.list_devices()?;
+    let mounts = sys.mounts()?;
+    let dev = match spec {
+        Some(s) => Some(device::find_by_spec(&devices, s)?),
+        None => None,
+    };
+    prepare_enroll_on(sys, &devices, &mounts, dev, kind, progress, cancel)
+}
+
+/// A measured, not yet stored replacement baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptCandidate {
+    pub target: String,
+    pub measurement: Measurement,
+    /// Difference to the current baseline, `None` if nothing changed.
+    pub diff: Option<Diff>,
+    pub warnings: Vec<String>,
+    pub untrusted: Vec<String>,
+}
+
+/// Measure a target afresh as a candidate for its new baseline. The region
+/// of raw targets is re-derived from the device's current content, exactly
+/// as at enrollment.
+pub fn prepare_accept(
+    sys: &dyn System,
+    target: &Target,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    cancel: &AtomicBool,
+) -> Result<AcceptCandidate> {
+    let devices = sys.list_devices()?;
+    let mounts = sys.mounts()?;
+    let dev = resolve_target(&devices, target)?;
+    let untrusted = dev
+        .map(|d| disk_in_use_reasons(&devices, &mounts, d))
+        .unwrap_or_default();
+    let ctx = MeasureCtx {
+        sys,
+        devices: &devices,
+        mounts: &mounts,
+        progress,
+        cancel,
+    };
+    let measured = measure_fresh(&ctx, target.kind, dev)?;
+    Ok(AcceptCandidate {
+        target: target.name.clone(),
+        diff: compare(&target.baseline, &measured.measurement),
+        measurement: measured.measurement,
+        warnings: measured.warnings,
+        untrusted,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::parse_lsblk_json;
+    use crate::layout::testimg;
+    use crate::model::StoreData;
+    use crate::system::FakeSystem;
+    use crate::testutil::TempDir;
+    use std::fs;
+
+    const SAMPLE: &str = r#"{"blockdevices":[
+      {"name":"sda","kname":"sda","path":"/dev/sda","type":"disk","size":256060514304,"rm":false,"pttype":"gpt","wwn":"0x5","tran":"sata","children":[
+        {"name":"sda1","kname":"sda1","path":"/dev/sda1","type":"part","size":1048576,"partuuid":"p1","parttype":"21686148-6449-6e6f-744e-656564454649"},
+        {"name":"sda2","kname":"sda2","path":"/dev/sda2","type":"part","size":536870912,"fstype":"vfat","uuid":"AAAA-BBBB","partuuid":"p2","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+        {"name":"sda3","kname":"sda3","path":"/dev/sda3","type":"part","size":1073741824,"fstype":"ext4","uuid":"u3","label":"Boot!","partuuid":"p3"},
+        {"name":"sda4","kname":"sda4","path":"/dev/sda4","type":"part","size":200000000000,"fstype":"crypto_LUKS","uuid":"u4","partuuid":"p4","children":[
+          {"name":"root","kname":"dm-0","path":"/dev/mapper/root","type":"crypt","size":199000000000,"fstype":"ext4","uuid":"u5"}]},
+        {"name":"sda5","kname":"sda5","path":"/dev/sda5","type":"part","size":50000000000,"fstype":"ext4","uuid":"u6","partuuid":"p5"},
+        {"name":"sda6","kname":"sda6","path":"/dev/sda6","type":"part","size":8000000000,"fstype":"swap","uuid":"u7","partuuid":"p6"}
+      ]},
+      {"name":"sdb","kname":"sdb","path":"/dev/sdb","type":"disk","size":16000000000,"rm":true,"pttype":"dos","tran":"usb","serial":"USB1","children":[
+        {"name":"sdb1","kname":"sdb1","path":"/dev/sdb1","type":"part","size":2000000000,"fstype":"ext4","uuid":"u8","partuuid":"p7"}]},
+      {"name":"sr0","kname":"sr0","path":"/dev/sr0","type":"rom","size":1073741312},
+      {"name":"zram0","kname":"zram0","path":"/dev/zram0","type":"disk","size":0}
+    ]}"#;
+
+    fn find<'a>(c: &'a [Candidate], kname: &str, kind: TargetKind) -> Option<&'a Candidate> {
+        c.iter()
+            .find(|c| c.kname.as_deref() == Some(kname) && c.kind == kind)
+    }
+
+    #[test]
+    fn candidates_for_a_typical_disk() {
+        let devs = parse_lsblk_json(SAMPLE).unwrap();
+        let c = candidates(&devs, true);
+        assert!(find(&c, "sda", TargetKind::DiskHead).unwrap().recommended);
+        assert!(find(&c, "sda", TargetKind::BackupGpt).unwrap().recommended);
+        let bios = find(&c, "sda1", TargetKind::Raw).unwrap();
+        assert!(bios.recommended);
+        assert_eq!(bios.suggested_name, "bios-boot");
+        let esp = find(&c, "sda2", TargetKind::Files).unwrap();
+        assert!(esp.recommended);
+        assert_eq!(esp.suggested_name, "esp");
+        assert!(!find(&c, "sda2", TargetKind::Raw).unwrap().recommended);
+        let boot = find(&c, "sda3", TargetKind::Files).unwrap();
+        assert!(boot.recommended);
+        assert_eq!(boot.suggested_name, "boot!");
+        assert!(
+            find(&c, "sda4", TargetKind::LuksHeader)
+                .unwrap()
+                .recommended
+        );
+        // The decrypted mapping is not offered.
+        assert!(!c.iter().any(|c| c.kname.as_deref() == Some("dm-0")));
+        // A large data filesystem is offered but not recommended.
+        assert!(!find(&c, "sda5", TargetKind::Files).unwrap().recommended);
+        assert!(find(&c, "sda5", TargetKind::Raw).is_none());
+        // Swap has no file mode.
+        assert!(find(&c, "sda6", TargetKind::Files).is_none());
+        // The removable stick is listed, never recommended.
+        assert!(!find(&c, "sdb", TargetKind::DiskHead).unwrap().recommended);
+        assert!(find(&c, "sdb", TargetKind::BackupGpt).is_none());
+        assert!(!find(&c, "sdb1", TargetKind::Files).unwrap().recommended);
+        // Optical drives and empty devices are skipped.
+        assert!(
+            !c.iter()
+                .any(|c| matches!(c.kname.as_deref(), Some("sr0" | "zram0")))
+        );
+        // UEFI variables are offered last and not recommended.
+        let last = c.last().unwrap();
+        assert_eq!(last.kind, TargetKind::EfiVars);
+        assert!(!last.recommended);
+        assert!(
+            !candidates(&devs, false)
+                .iter()
+                .any(|c| c.kind == TargetKind::EfiVars)
+        );
+        // Every suggested name can be turned into a valid target name.
+        let store = StoreData::new(0);
+        for cand in &c {
+            crate::model::validate_name(&store.free_name(&cand.suggested_name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn default_kinds() {
+        let devs = parse_lsblk_json(SAMPLE).unwrap();
+        let by = |k: &str| devs.iter().find(|d| d.kname == k).unwrap();
+        assert_eq!(default_kind(by("sda1")).unwrap(), TargetKind::Raw);
+        assert_eq!(default_kind(by("sda2")).unwrap(), TargetKind::Files);
+        assert_eq!(default_kind(by("sda4")).unwrap(), TargetKind::LuksHeader);
+        assert!(
+            default_kind(by("sda"))
+                .unwrap_err()
+                .to_string()
+                .contains("--recommended")
+        );
+        assert!(
+            default_kind(by("sda6"))
+                .unwrap_err()
+                .to_string()
+                .contains("--kind raw")
+        );
+    }
+
+    #[test]
+    fn candidates_handle_empty_and_odd_inputs() {
+        assert!(candidates(&[], false).is_empty());
+        assert_eq!(candidates(&[], true).len(), 1);
+        // A partition whose parent is missing from the list is not top-level
+        // and is simply not offered.
+        let orphan = BlockDevice {
+            kname: "sdx1".into(),
+            parents: vec!["sdx".into()],
+            dev_type: "part".into(),
+            size: 10,
+            ..Default::default()
+        };
+        assert!(candidates(&[orphan], false).is_empty());
+    }
+
+    fn fake_disk(tmp: &TempDir) -> (FakeSystem, std::path::PathBuf) {
+        let disk = tmp.path().join("disk.img");
+        fs::write(&disk, testimg::gpt_disk(8192, &[(2048, 8000)])).unwrap();
+        let luks = tmp.path().join("luks.img");
+        fs::write(&luks, testimg::luks2_device(4 << 20, 1 << 20)).unwrap();
+        let sys = FakeSystem::new(vec![
+            BlockDevice {
+                kname: "sda".into(),
+                path: disk.clone(),
+                dev_type: "disk".into(),
+                serial: Some("S".into()),
+                pttype: Some("gpt".into()),
+                ..Default::default()
+            },
+            BlockDevice {
+                kname: "sda1".into(),
+                path: luks,
+                parents: vec!["sda".into()],
+                dev_type: "part".into(),
+                fstype: Some("crypto_LUKS".into()),
+                uuid: Some("luks-uuid".into()),
+                partuuid: Some("p1".into()),
+                ..Default::default()
+            },
+        ]);
+        (sys, disk)
+    }
+
+    #[test]
+    fn enroll_checks_kind_against_device() {
+        let tmp = TempDir::new("ops-kind");
+        let (sys, _) = fake_disk(&tmp);
+        let c = AtomicBool::new(false);
+        let np = |_: u64, _: u64| {};
+        // Disk-level kinds need a whole disk.
+        let e = prepare_enroll(&sys, Some("sda1"), TargetKind::DiskHead, &np, &c).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Usage);
+        // File mode needs a supported filesystem.
+        let e = prepare_enroll(&sys, Some("sda1"), TargetKind::Files, &np, &c).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        // LUKS header on something that is not LUKS.
+        assert!(prepare_enroll(&sys, Some("sda"), TargetKind::LuksHeader, &np, &c).is_err());
+        // efivars takes no device and needs UEFI.
+        assert!(prepare_enroll(&sys, Some("sda"), TargetKind::EfiVars, &np, &c).is_err());
+        assert!(prepare_enroll(&sys, None, TargetKind::EfiVars, &np, &c).is_err());
+        assert!(prepare_enroll(&sys, None, TargetKind::Raw, &np, &c).is_err());
+        assert!(prepare_enroll(&sys, Some("nope"), TargetKind::Raw, &np, &c).is_err());
+        // The valid ones work.
+        let p = prepare_enroll(&sys, Some("sda1"), TargetKind::LuksHeader, &np, &c).unwrap();
+        let Measurement::Raw(r) = &p.measurement else {
+            panic!()
+        };
+        assert_eq!(r.length, 1 << 20);
+        assert_eq!(p.suggested_name, "sda1-luks-header");
+        let p = prepare_enroll(&sys, Some("sda"), TargetKind::DiskHead, &np, &c).unwrap();
+        assert!(p.locator.whole_disk);
+        assert!(p.warnings.is_empty());
+    }
+
+    #[test]
+    fn accept_candidate_follows_a_moved_first_partition() {
+        let tmp = TempDir::new("ops-accept");
+        let (sys, disk) = fake_disk(&tmp);
+        let c = AtomicBool::new(false);
+        let np = |_: u64, _: u64| {};
+        let p = prepare_enroll(&sys, Some("sda"), TargetKind::DiskHead, &np, &c).unwrap();
+        let mut store = StoreData::new(0);
+        store
+            .enroll("head", p.kind, p.locator, &p.description, p.measurement, 1)
+            .unwrap();
+
+        // Nothing changed: the candidate equals the baseline.
+        let cand = prepare_accept(&sys, store.find("head").unwrap(), &np, &c).unwrap();
+        assert!(cand.diff.is_none());
+
+        // Repartitioned: first partition now starts at sector 1024.
+        fs::write(&disk, testimg::gpt_disk(8192, &[(1024, 8000)])).unwrap();
+        let cand = prepare_accept(&sys, store.find("head").unwrap(), &np, &c).unwrap();
+        let Some(Diff::Raw(d)) = &cand.diff else {
+            panic!("expected raw diff");
+        };
+        assert_eq!(d.region, Some(((0, 2048 * 512), (0, 1024 * 512))));
+        assert!(!d.comparable);
+        // Accepting stores exactly the reviewed measurement.
+        store
+            .accept_baseline("head", cand.measurement.clone(), 2)
+            .unwrap();
+        assert_eq!(store.find("head").unwrap().baseline, cand.measurement);
+        let cand = prepare_accept(&sys, store.find("head").unwrap(), &np, &c).unwrap();
+        assert!(cand.diff.is_none());
+    }
+
+    #[test]
+    fn accept_fails_closed_when_the_target_cannot_be_measured() {
+        let tmp = TempDir::new("ops-accept-err");
+        let (sys, disk) = fake_disk(&tmp);
+        let c = AtomicBool::new(false);
+        let np = |_: u64, _: u64| {};
+        let p = prepare_enroll(&sys, Some("sda"), TargetKind::DiskHead, &np, &c).unwrap();
+        let mut store = StoreData::new(0);
+        store
+            .enroll("head", p.kind, p.locator, &p.description, p.measurement, 1)
+            .unwrap();
+        fs::remove_file(&disk).unwrap();
+        assert!(prepare_accept(&sys, store.find("head").unwrap(), &np, &c).is_err());
+        sys.devices.lock().unwrap().clear();
+        let e = prepare_accept(&sys, store.find("head").unwrap(), &np, &c).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+    }
+}

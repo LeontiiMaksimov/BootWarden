@@ -1,0 +1,428 @@
+//! The boundary between BootWarden and the machine it runs on.
+//!
+//! Everything that touches real devices goes through the [`System`] trait:
+//! listing block devices, reading the mount table, opening a device for raw
+//! reads and mounting a filesystem read-only. [`LinuxSystem`] is the real
+//! implementation. `FakeSystem` exists only in test builds and lets regular
+//! files and directories stand in for devices.
+
+use crate::device::{self, BlockDevice, MountEntry};
+use crate::error::{Error, ErrorKind, Result};
+use std::fs::File;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// A filesystem made available for reading.
+pub trait MountedTree {
+    /// Directory under which the filesystem's content is visible.
+    fn root(&self) -> &Path;
+    /// Whether every entry must be on the same device number as the root.
+    fn same_device(&self) -> bool;
+    /// Notes about how the mount was made that the user should see.
+    fn warnings(&self) -> Vec<String>;
+    /// Unmount and clean up, reporting failure. Dropping without calling
+    /// this also cleans up, but silently.
+    fn close(self: Box<Self>) -> Result<()>;
+}
+
+/// Access to the machine.
+pub trait System: Send + Sync {
+    /// All block devices.
+    fn list_devices(&self) -> Result<Vec<BlockDevice>>;
+    /// The current mount table.
+    fn mounts(&self) -> Result<Vec<MountEntry>>;
+    /// Open a device for reading raw bytes.
+    fn open_device(&self, dev: &BlockDevice) -> Result<File>;
+    /// Mount `dev` read-only in a private place.
+    fn mount_readonly(&self, dev: &BlockDevice, fstype: &str) -> Result<Box<dyn MountedTree>>;
+    /// Directory holding UEFI variables, if the machine booted via UEFI.
+    fn efivars_dir(&self) -> Option<PathBuf>;
+    /// Whether the process has the privileges device access needs.
+    fn is_root(&self) -> bool;
+    /// Current time, seconds since the Unix epoch.
+    fn now(&self) -> u64;
+    /// True if this is not the real machine (test seam). Shown in output.
+    fn is_fake(&self) -> bool {
+        false
+    }
+}
+
+/// The real machine.
+#[derive(Default)]
+pub struct LinuxSystem;
+
+/// Where efivarfs is mounted.
+pub const EFIVARS_DIR: &str = "/sys/firmware/efi/efivars";
+
+fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let path = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    let out = Command::new(program)
+        .args(args)
+        .env_clear()
+        .env("PATH", path)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Error::new(ErrorKind::Device, format!("cannot run {program}: {e}")))?;
+    if !out.status.success() {
+        return Err(Error::new(
+            ErrorKind::Device,
+            format!(
+                "{program} failed ({}): {}",
+                out.status,
+                crate::util::sanitize(String::from_utf8_lossy(&out.stderr).trim())
+            ),
+        ));
+    }
+    Ok(out.stdout)
+}
+
+impl System for LinuxSystem {
+    fn list_devices(&self) -> Result<Vec<BlockDevice>> {
+        let out = run_tool(
+            "lsblk",
+            &["--json", "--bytes", "--output", device::LSBLK_COLUMNS],
+        )?;
+        let text = String::from_utf8(out)
+            .map_err(|_| Error::new(ErrorKind::Device, "lsblk output is not valid UTF-8"))?;
+        let mut devices = device::parse_lsblk_json(&text)?;
+        probe_devices(&mut devices);
+        Ok(devices)
+    }
+
+    fn mounts(&self) -> Result<Vec<MountEntry>> {
+        let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
+            Error::new(
+                ErrorKind::Device,
+                format!("cannot read /proc/self/mountinfo: {e}"),
+            )
+        })?;
+        device::parse_mountinfo(&text)
+    }
+
+    fn open_device(&self, dev: &BlockDevice) -> Result<File> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NOCTTY.bits())
+            .open(&dev.path)
+            .map_err(|e| {
+                Error::new(
+                    ErrorKind::Measure,
+                    format!("cannot open {}: {e}", dev.path.display()),
+                )
+            })?;
+        let meta = f.metadata().map_err(|e| {
+            Error::new(
+                ErrorKind::Measure,
+                format!("cannot stat {}: {e}", dev.path.display()),
+            )
+        })?;
+        if !meta.file_type().is_block_device() {
+            return Err(Error::new(
+                ErrorKind::Measure,
+                format!("{} is not a block device", dev.path.display()),
+            ));
+        }
+        check_dev_number(dev, meta.rdev())?;
+        Ok(f)
+    }
+
+    fn mount_readonly(&self, dev: &BlockDevice, fstype: &str) -> Result<Box<dyn MountedTree>> {
+        let guard = crate::mount::MountGuard::mount(dev, fstype)?;
+        Ok(Box::new(guard))
+    }
+
+    fn efivars_dir(&self) -> Option<PathBuf> {
+        let p = PathBuf::from(EFIVARS_DIR);
+        p.is_dir().then_some(p)
+    }
+
+    fn is_root(&self) -> bool {
+        nix::unistd::geteuid().is_root()
+    }
+
+    fn now(&self) -> u64 {
+        crate::util::now_unix()
+    }
+}
+
+/// Probe each device's content directly with `blkid -p` and let the result
+/// replace what lsblk reported. lsblk takes filesystem types and UUIDs from
+/// the udev database, which does not exist on systems without udev; the
+/// direct probe always reads the device.
+///
+/// If `blkid` cannot be run at all, lsblk's values are kept. If a single
+/// probe fails for another reason (I/O error, permission), that device keeps
+/// lsblk's values; reading it later fails loudly anyway.
+fn probe_devices(devices: &mut [BlockDevice]) {
+    let path = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    for dev in devices.iter_mut() {
+        if dev.size == 0 {
+            continue;
+        }
+        let out = Command::new("blkid")
+            .args(["-p", "-o", "export"])
+            .arg(&dev.path)
+            .env_clear()
+            .env("PATH", &path)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output();
+        let out = match out {
+            Ok(o) => o,
+            // blkid is not installed: nothing more to learn for any device.
+            Err(_) => return,
+        };
+        match out.status.code() {
+            Some(0) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                dev.apply_probe(&device::Probe::Found(device::parse_blkid_export(&text)));
+            }
+            // Exit code 2 means "nothing found" when blkid printed no error;
+            // with an error message the probe itself failed.
+            Some(2) if out.stderr.is_empty() => dev.apply_probe(&device::Probe::Nothing),
+            Some(8) => dev.apply_probe(&device::Probe::Ambivalent),
+            _ => {}
+        }
+    }
+}
+
+/// Fail unless the opened node's device number is the one lsblk reported.
+/// Guards against device names being reassigned between listing and opening.
+pub(crate) fn check_dev_number(dev: &BlockDevice, rdev: u64) -> Result<()> {
+    let actual = (
+        nix::sys::stat::major(rdev) as u32,
+        nix::sys::stat::minor(rdev) as u32,
+    );
+    match dev.maj_min {
+        Some(expected) if expected == actual => Ok(()),
+        Some(expected) => Err(Error::new(
+            ErrorKind::Measure,
+            format!(
+                "{} has device number {}:{} but {}:{} was expected; devices changed during the run",
+                dev.path.display(),
+                actual.0,
+                actual.1,
+                expected.0,
+                expected.1
+            ),
+        )),
+        None => Err(Error::new(
+            ErrorKind::Measure,
+            format!("no device number known for {}", dev.path.display()),
+        )),
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+pub use fake::FakeSystem;
+
+#[cfg(any(test, feature = "test-seams"))]
+mod fake {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A stand-in machine for tests. Device "paths" point at regular files
+    /// (raw reads) or directories (stand-ins for mounted filesystems).
+    ///
+    /// Compiled only for tests and with the `test-seams` feature; release
+    /// builds do not contain it.
+    pub struct FakeSystem {
+        pub devices: Mutex<Vec<BlockDevice>>,
+        pub mounts: Mutex<Vec<MountEntry>>,
+        pub efivars: Mutex<Option<PathBuf>>,
+        pub now: Mutex<u64>,
+        /// Number of trees currently "mounted".
+        pub open_mounts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FakeSystem {
+        /// A fake machine with the given devices and nothing mounted.
+        pub fn new(devices: Vec<BlockDevice>) -> Self {
+            Self {
+                devices: Mutex::new(devices),
+                mounts: Mutex::new(Vec::new()),
+                efivars: Mutex::new(None),
+                now: Mutex::new(1_800_000_000),
+                open_mounts: Default::default(),
+            }
+        }
+
+        /// Build from the environment: `BOOTWARDEN_TEST_LSBLK` names a file
+        /// with lsblk JSON, `BOOTWARDEN_TEST_MOUNTINFO` optionally a
+        /// mountinfo file, `BOOTWARDEN_TEST_EFIVARS` optionally a directory.
+        pub fn from_env() -> Result<Option<Self>> {
+            let Some(lsblk) = std::env::var_os("BOOTWARDEN_TEST_LSBLK") else {
+                return Ok(None);
+            };
+            let text = std::fs::read_to_string(&lsblk)
+                .map_err(|e| Error::io("cannot read BOOTWARDEN_TEST_LSBLK file", e))?;
+            let sys = Self::new(device::parse_lsblk_json(&text)?);
+            if let Some(mi) = std::env::var_os("BOOTWARDEN_TEST_MOUNTINFO") {
+                let text = std::fs::read_to_string(&mi)
+                    .map_err(|e| Error::io("cannot read BOOTWARDEN_TEST_MOUNTINFO file", e))?;
+                *sys.mounts.lock().expect("lock") = device::parse_mountinfo(&text)?;
+            }
+            if let Some(dir) = std::env::var_os("BOOTWARDEN_TEST_EFIVARS") {
+                *sys.efivars.lock().expect("lock") = Some(PathBuf::from(dir));
+            }
+            if let Some(now) = std::env::var("BOOTWARDEN_TEST_NOW")
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                *sys.now.lock().expect("lock") = now;
+            }
+            Ok(Some(sys))
+        }
+    }
+
+    struct FakeTree {
+        root: PathBuf,
+        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MountedTree for FakeTree {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+        fn same_device(&self) -> bool {
+            true
+        }
+        fn warnings(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn close(self: Box<Self>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for FakeTree {
+        fn drop(&mut self) {
+            self.counter
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl System for FakeSystem {
+        fn list_devices(&self) -> Result<Vec<BlockDevice>> {
+            // Re-stat sizes so that tests can grow or shrink stand-in files.
+            let mut devs = self.devices.lock().expect("lock").clone();
+            for d in &mut devs {
+                if let Ok(m) = std::fs::metadata(&d.path)
+                    && m.is_file()
+                {
+                    d.size = m.len();
+                }
+            }
+            Ok(devs)
+        }
+
+        fn mounts(&self) -> Result<Vec<MountEntry>> {
+            Ok(self.mounts.lock().expect("lock").clone())
+        }
+
+        fn open_device(&self, dev: &BlockDevice) -> Result<File> {
+            let f = File::open(&dev.path).map_err(|e| {
+                Error::new(
+                    ErrorKind::Measure,
+                    format!("cannot open {}: {e}", dev.path.display()),
+                )
+            })?;
+            let meta = f.metadata().map_err(|e| Error::io("stat", e))?;
+            if !meta.is_file() {
+                return Err(Error::new(
+                    ErrorKind::Measure,
+                    format!("{} is not a regular file (fake device)", dev.path.display()),
+                ));
+            }
+            Ok(f)
+        }
+
+        fn mount_readonly(&self, dev: &BlockDevice, _fstype: &str) -> Result<Box<dyn MountedTree>> {
+            if !dev.path.is_dir() {
+                return Err(Error::new(
+                    ErrorKind::Mount,
+                    format!(
+                        "cannot mount {}: not a directory (fake filesystem)",
+                        dev.path.display()
+                    ),
+                ));
+            }
+            self.open_mounts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(FakeTree {
+                root: dev.path.clone(),
+                counter: self.open_mounts.clone(),
+            }))
+        }
+
+        fn efivars_dir(&self) -> Option<PathBuf> {
+            self.efivars.lock().expect("lock").clone()
+        }
+
+        fn is_root(&self) -> bool {
+            true
+        }
+
+        fn now(&self) -> u64 {
+            *self.now.lock().expect("lock")
+        }
+
+        fn is_fake(&self) -> bool {
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_number_check() {
+        let dev = BlockDevice {
+            path: "/dev/x".into(),
+            maj_min: Some((8, 1)),
+            ..Default::default()
+        };
+        let rdev = nix::sys::stat::makedev(8, 1);
+        assert!(check_dev_number(&dev, rdev).is_ok());
+        let other = nix::sys::stat::makedev(8, 2);
+        assert_eq!(
+            check_dev_number(&dev, other).unwrap_err().kind(),
+            ErrorKind::Measure
+        );
+        let unknown = BlockDevice::default();
+        assert!(check_dev_number(&unknown, rdev).is_err());
+    }
+
+    #[test]
+    fn linux_system_refuses_non_block_devices() {
+        let dev = BlockDevice {
+            path: "/dev/null".into(),
+            maj_min: Some((1, 3)),
+            ..Default::default()
+        };
+        let e = LinuxSystem.open_device(&dev).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Measure);
+        let missing = BlockDevice {
+            path: "/dev/bootwarden-does-not-exist".into(),
+            maj_min: Some((1, 3)),
+            ..Default::default()
+        };
+        assert!(LinuxSystem.open_device(&missing).is_err());
+    }
+
+    #[test]
+    fn external_tool_failure_is_a_device_error() {
+        let e = run_tool("bootwarden-no-such-tool", &[]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Device);
+        let e = run_tool("false", &[]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Device);
+    }
+}
