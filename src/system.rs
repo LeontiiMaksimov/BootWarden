@@ -292,7 +292,8 @@ mod fake {
     use std::sync::Mutex;
 
     /// A stand-in machine for tests. Device "paths" point at regular files
-    /// (raw reads) or directories (stand-ins for mounted filesystems).
+    /// (raw reads) or directories (stand-ins for mounted filesystems; raw
+    /// reads of such a device go to `<directory>.raw` if that file exists).
     ///
     /// Compiled only for tests and with the `test-seams` feature; release
     /// builds do not contain it.
@@ -391,7 +392,15 @@ mod fake {
         }
 
         fn open_device(&self, dev: &BlockDevice) -> Result<File> {
-            let f = File::open(&dev.path).map_err(|e| {
+            // A filesystem stand-in (a directory) may have its "raw bytes"
+            // next to it, in a file named like it with `.raw` appended.
+            let raw = PathBuf::from(format!("{}.raw", dev.path.display()));
+            let path = if dev.path.is_dir() && raw.is_file() {
+                raw
+            } else {
+                dev.path.clone()
+            };
+            let f = File::open(&path).map_err(|e| {
                 Error::new(
                     ErrorKind::Measure,
                     format!("cannot open {}: {e}", dev.path.display()),

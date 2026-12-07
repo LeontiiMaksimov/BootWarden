@@ -929,6 +929,52 @@ fn the_verdict_stays_on_the_terminal_in_command_line_words() {
 }
 
 #[test]
+fn the_strict_set_is_one_key_away_and_explained() {
+    let mut r = Rig::unlocked("tui-strict");
+    let raw = PathBuf::from(format!("{}.raw", r.m.boot.display()));
+    fs::write(&raw, vec![0x42u8; 8192]).unwrap();
+    r.press(ch('e'));
+    assert!(r.app.status.contains("--strict"), "{}", r.app.status);
+    let screen = r.screen(80, 24);
+    assert!(screen.contains("s: +strict"), "{screen}");
+    assert!(screen.contains('+'), "{screen}");
+    r.press(ch('s'));
+    let Mode::Enroll { rows, checked, .. } = &r.app.mode else {
+        panic!()
+    };
+    for (row, c) in rows.iter().zip(checked) {
+        assert_eq!(*c, row.candidate.recommended || row.candidate.strict);
+    }
+    assert!(rows.iter().any(|r| r.candidate.strict));
+    r.press(key(KeyCode::Enter));
+    let Mode::Message { lines, .. } = &r.app.mode else {
+        panic!("expected the enrollment result")
+    };
+    assert!(
+        lines.iter().any(|l| l.starts_with("Strict: 'boot-raw'")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("file mode compares")));
+    r.press(key(KeyCode::Enter));
+
+    // The installed system mounted /boot read-write: bytes changed, files
+    // did not. A mismatch, worded for this case.
+    r.press(ch('v'));
+    assert_eq!(r.app.headline.as_ref().unwrap().title, "MATCH");
+    let mut img = fs::read(&raw).unwrap();
+    img[2000] ^= 1;
+    fs::write(&raw, &img).unwrap();
+    r.press(ch('v'));
+    let h = r.app.headline.as_ref().unwrap();
+    assert_eq!(h.title, "MISMATCH");
+    assert!(h.text.contains("Only raw bytes differ"), "{}", h.text);
+    assert!(h.advice.iter().any(|a| a.contains("select it, press a")));
+    assert_eq!(r.app.exit_code(), 1);
+    let screen = r.screen(120, 30);
+    assert!(screen.contains("the files match ('boot')"), "{screen}");
+}
+
+#[test]
 fn closing_never_leaves_a_stale_verdict_on_the_terminal() {
     let r = Rig::new("tui-closing-locked");
     assert!(r.app.closing_lines().is_empty(), "nothing before unlocking");

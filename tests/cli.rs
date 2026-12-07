@@ -1178,6 +1178,19 @@ fn an_empty_store_variable_means_the_default_path() {
 }
 
 impl Machine {
+    /// Give /boot and the ESP raw bytes (`<dir>.raw`), so that they can be
+    /// measured in raw mode as well as in file mode.
+    fn with_raw_images(self) -> Self {
+        for (dir, fill) in [(&self.boot, 0x42u8), (&self.esp, 0xEFu8)] {
+            fs::write(format!("{}.raw", dir.display()), vec![fill; 64 << 10]).unwrap();
+        }
+        self
+    }
+
+    fn boot_raw(&self) -> PathBuf {
+        PathBuf::from(format!("{}.raw", self.boot.display()))
+    }
+
     /// Add a second, unenrolled internal disk to the device list.
     fn attach_second_disk(&self) {
         let second = self.tmp.0.join("second.img");
@@ -1194,6 +1207,158 @@ impl Machine {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn devices_offers_the_strict_set_and_says_what_it_needs() {
+    let m = Machine::new("devices-strict");
+    let r = m.run(&["devices"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("+ = added by --strict"), "{}", r.stdout);
+    let plus: Vec<&str> = r
+        .stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with("+ "))
+        .collect();
+    assert_eq!(plus.len(), 2, "ESP and /boot: {plus:?}");
+    assert!(plus.iter().all(|l| l.contains("--kind raw")), "{plus:?}");
+    assert!(r.stdout.contains("--strict also measures every byte"));
+    assert!(r.stdout.contains("read-only"));
+}
+
+#[test]
+fn strict_enrollment_adds_raw_targets_and_says_what_it_requires() {
+    let m = Machine::new("strict").with_raw_images();
+    m.init();
+    let disk = m.disk.to_str().unwrap();
+    // --strict only makes sense with --recommended.
+    assert_eq!(m.run(&["enroll", "--strict", "sda1"]).code, 2);
+
+    let r = m.run(&["enroll", "--recommended", "--strict", disk]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(
+        r.stdout.contains("Enrolled 'esp-raw' (raw)"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("Enrolled 'boot-raw' (raw)"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("Strict: 'esp-raw', 'boot-raw' cover every byte"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("mounts /boot and the ESP read-only"));
+    // The two-line summary replaces the notes that say the same.
+    assert!(
+        !r.stdout.contains("note: file mode compares"),
+        "{}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains("note: raw mode on a filesystem"));
+    assert!(!r.stdout.contains("Stronger"));
+    let r = m.run(&["verify"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("All 7 targets were measured completely"));
+}
+
+#[test]
+fn enrolling_the_recommended_set_again_adds_only_what_is_new() {
+    let m = Machine::new("strict-later").with_raw_images();
+    m.init();
+    let disk = m.disk.to_str().unwrap();
+    let r = m.run(&["enroll", "--recommended", disk]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    // Without --strict, the stronger option is named once, with its cost.
+    assert!(r.stdout.contains("--recommended --strict"), "{}", r.stdout);
+
+    let r = m.run(&["enroll", "--recommended", "--strict", disk]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(
+        r.stdout.contains("Already enrolled: 'boot' (files)"),
+        "{}",
+        r.stdout
+    );
+    assert!(!r.stdout.contains("FAILED"), "{}", r.stdout);
+    assert!(!r.stdout.contains("could NOT be enrolled"));
+    assert!(r.stdout.contains("Enrolled 'boot-raw' (raw)"));
+    assert!(r.stdout.contains("Strict: 'esp-raw', 'boot-raw'"));
+
+    let r = m.run(&["enroll", "--recommended", "--strict", disk]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("Nothing new to enroll"), "{}", r.stdout);
+    let s = m.run(&["status"]).stdout;
+    assert_eq!(
+        s.matches(" (raw)").count(),
+        3,
+        "bios-boot and two strict: {s}"
+    );
+}
+
+#[test]
+fn raw_change_under_matching_files_is_a_mismatch_that_says_so() {
+    let m = Machine::new("strict-verify").with_raw_images();
+    m.init();
+    let disk = m.disk.to_str().unwrap();
+    assert_eq!(
+        m.run(&["enroll", "--recommended", "--strict", disk]).code,
+        0
+    );
+
+    // A read-write mount in the installed system: bytes change, files do not.
+    flip_byte(&m.boot_raw(), 1024 + 0x38);
+    let r = m.run(&["verify"]);
+    assert_eq!(r.code, 1, "never a pass: {}", r.all());
+    assert!(r.stdout.contains("RESULT: MISMATCH"));
+    assert!(r.stdout.contains("[MATCH   ] boot (files"), "{}", r.stdout);
+    assert!(
+        r.stdout.contains("[MISMATCH] boot-raw (raw"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("The files of this filesystem all match (target 'boot')"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("Only raw bytes differ: the files on the same filesystem match (boot)"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("does not") || r.stdout.contains("but not a crafted filesystem"));
+    assert!(
+        r.stdout.contains("bootwarden accept boot-raw"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("Harden the installed system"));
+    let quiet = m.run(&["verify", "--quiet"]);
+    assert_eq!(quiet.code, 1);
+
+    // A real file change on top: the plain mismatch wording, no reassurance.
+    fs::write(m.boot.join("grub/grub.cfg"), b"menuentry 'Evil' {}").unwrap();
+    flip_byte(&m.boot_raw(), 30_000);
+    let r = m.run(&["verify"]);
+    assert_eq!(r.code, 1, "{}", r.all());
+    assert!(r.stdout.contains("[MISMATCH] boot (files"), "{}", r.stdout);
+    assert!(!r.stdout.contains("all match"), "{}", r.stdout);
+    assert!(!r.stdout.contains("Only raw bytes differ"), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("Do NOT type your disk passphrase on this machine")
+    );
+
+    // Accepting both (an update the user made) brings MATCH back.
+    let r = m.run(&["accept", "--changed", "--yes"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert_eq!(m.run(&["verify"]).code, 0);
 }
 
 #[test]

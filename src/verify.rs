@@ -219,6 +219,25 @@ pub struct TargetReport {
     pub untrusted: Vec<String>,
     /// The measurement, when one was completed.
     pub measurement: Option<Measurement>,
+    /// For a raw target that differs: the name of a files target on the
+    /// same device that matched. Its files are unchanged as Linux sees
+    /// them; what changed lies outside their content.
+    pub files_match: Option<String>,
+}
+
+impl TargetReport {
+    /// What a raw mismatch whose files matched means, one sentence. Safe to
+    /// print.
+    pub fn files_match_note(&self) -> Option<String> {
+        self.files_match.as_ref().map(|f| {
+            format!(
+                "The files of this filesystem all match (target '{f}'): no file was changed, \
+                 added or removed as Linux sees it. The change is in filesystem metadata, free \
+                 space, or data only a boot loader's own driver reads; a read-write mount of \
+                 ext4 changes it every time."
+            )
+        })
+    }
 }
 
 /// Result of a verification run.
@@ -380,18 +399,72 @@ impl Report {
                         )
                     })
                     .collect();
-                let advice = vec![
-                    NO_PASSPHRASE.to_owned(),
-                    pick(
-                        "If you made every one of these changes yourself, review them with \
-                         `bootwarden diff NAME` and store them with `bootwarden accept NAME`.",
-                        "If you made every change yourself: select the target, press Enter to \
-                         review it and a to accept it.",
-                    ),
-                    "If you cannot explain every change, assume the machine was tampered with \
-                     (README: \"What to do on a mismatch\")."
-                        .to_owned(),
-                ];
+                let raw_only: Vec<&TargetReport> = self
+                    .targets
+                    .iter()
+                    .filter(|t| t.files_match.is_some())
+                    .collect();
+                let advice = if failed.is_empty() && raw_only.len() == mismatched.len() {
+                    // Only raw targets differ, and the files on the same
+                    // filesystems match: say exactly that, and the one cause
+                    // to look for, without making it sound harmless.
+                    text.push_str(&format!(
+                        " Only raw bytes differ: the files on the same {} match ({}). That rules \
+                         out a replaced, added or removed file as Linux sees it, but not a \
+                         crafted filesystem that shows the boot loader other files, which is \
+                         what the raw {} there to catch.",
+                        if raw_only.len() == 1 {
+                            "filesystem"
+                        } else {
+                            "filesystems"
+                        },
+                        raw_only
+                            .iter()
+                            .filter_map(|t| t.files_match.as_deref())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        if raw_only.len() == 1 {
+                            "target is"
+                        } else {
+                            "targets are"
+                        }
+                    ));
+                    let names = mismatched.join(" ");
+                    vec![
+                        "Do NOT type your disk passphrase until you can explain this change."
+                            .to_owned(),
+                        format!(
+                            "If the installed system mounts this filesystem read-write, that \
+                             causes this on every boot and the raw target protects nothing: make \
+                             the mount read-only (README: \"Harden the installed system\"), then \
+                             {}; or remove the raw target and rely on file mode.",
+                            if cli {
+                                format!(
+                                    "store the current state once (`bootwarden accept {names}`)"
+                                )
+                            } else {
+                                "accept the current state once (select it, press a)".to_owned()
+                            }
+                        ),
+                        "If it is mounted read-only and you did not update, nothing should have \
+                         written to it: assume the machine was tampered with (README: \"What to \
+                         do on a mismatch\")."
+                            .to_owned(),
+                    ]
+                } else {
+                    vec![
+                        NO_PASSPHRASE.to_owned(),
+                        pick(
+                            "If you made every one of these changes yourself, review them with \
+                             `bootwarden diff NAME` and store them with `bootwarden accept NAME`.",
+                            "If you made every change yourself: select the target, press Enter \
+                             to review it and a to accept it.",
+                        ),
+                        "If you cannot explain every change, assume the machine was tampered \
+                         with (README: \"What to do on a mismatch\")."
+                            .to_owned(),
+                    ]
+                };
                 (Level::Bad, "MISMATCH", text, advice)
             }
             Overall::Incomplete
@@ -655,6 +728,7 @@ pub fn verify_targets(
         on_event(VerifyEvent::Finished(idx, &report));
         reports.push(report);
     }
+    link_files_matches(&mut reports);
     let interrupted = reports.iter().any(|r| {
         matches!(
             r.verdict,
@@ -791,6 +865,28 @@ fn verify_one(
         warnings,
         untrusted,
         measurement,
+        files_match: None,
+    }
+}
+
+/// Link each raw target that differs to a files target on the same device
+/// that matched (see [`TargetReport::files_match`]).
+fn link_files_matches(reports: &mut [TargetReport]) {
+    let matched: Vec<(String, String)> = reports
+        .iter()
+        .filter(|r| r.kind == TargetKind::Files && r.verdict == Verdict::Match)
+        .filter_map(|r| Some((r.device.clone()?, r.name.clone())))
+        .collect();
+    for r in reports.iter_mut() {
+        if r.kind == TargetKind::Raw
+            && matches!(r.verdict, Verdict::Mismatch(Diff::Raw(_)))
+            && let Some(dev) = &r.device
+        {
+            r.files_match = matched
+                .iter()
+                .find(|(d, _)| d == dev)
+                .map(|(_, n)| n.clone());
+        }
     }
 }
 
@@ -1342,6 +1438,62 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(rep.headline().title, "PARTIAL MATCH");
+    }
+
+    #[test]
+    fn raw_change_under_matching_files_is_a_mismatch_that_says_so() {
+        let mut r = rig();
+        // /boot also measured in raw mode (the --strict companion).
+        let raw = std::path::PathBuf::from(format!("{}.raw", r.boot.display()));
+        fs::write(&raw, vec![0x42u8; 8192]).unwrap();
+        ops::prepare_enroll_spec(r.sys.as_ref(), Some("sda2"), TargetKind::Raw)
+            .unwrap()
+            .enroll_into(&mut r.store, Some("boot-raw"), 200)
+            .unwrap();
+        assert_eq!(run(&r).overall, Overall::Match);
+
+        // Bytes change, files do not (an ext4 read-write mount).
+        let mut img = fs::read(&raw).unwrap();
+        img[1100] ^= 1;
+        fs::write(&raw, &img).unwrap();
+        let rep = run(&r);
+        assert_eq!(rep.overall, Overall::Mismatch);
+        assert_eq!(rep.exit_code(true), EXIT_MISMATCH);
+        let t = rep.targets.iter().find(|t| t.name == "boot-raw").unwrap();
+        assert_eq!(t.files_match.as_deref(), Some("boot"));
+        assert!(t.files_match_note().unwrap().contains("'boot'"));
+        for ui in [Interface::Cli, Interface::Tui] {
+            let h = rep.headline_for(ui);
+            assert_eq!(h.title, "MISMATCH");
+            assert_eq!(h.level, Level::Bad);
+            assert!(h.text.contains("Only raw bytes differ"), "{}", h.text);
+            assert!(
+                h.text.contains("but not a crafted filesystem"),
+                "{}",
+                h.text
+            );
+            assert!(h.advice[0].contains("Do NOT type"), "{:?}", h.advice);
+            assert!(h.advice.iter().any(|a| a.contains("read-only")));
+            assert!(h.advice.iter().any(|a| a.contains("tampered")));
+        }
+        assert!(rep.headline().advice[1].contains("`bootwarden accept boot-raw`"));
+
+        // A file changes too: no reassurance, the plain mismatch advice.
+        fs::write(r.boot.join("vmlinuz"), b"kernel v2").unwrap();
+        let rep = run(&r);
+        let t = rep.targets.iter().find(|t| t.name == "boot-raw").unwrap();
+        assert!(t.files_match.is_none());
+        let h = rep.headline();
+        assert!(!h.text.contains("Only raw bytes"), "{}", h.text);
+        assert!(h.advice[0].contains("on this machine"), "{:?}", h.advice);
+
+        // Another target differs as well: also the plain wording.
+        fs::write(r.boot.join("vmlinuz"), b"kernel v1").unwrap();
+        let mut disk = fs::read(&r.disk).unwrap();
+        disk[5] ^= 0xff;
+        fs::write(&r.disk, &disk).unwrap();
+        let h = run(&r).headline();
+        assert!(!h.text.contains("Only raw bytes"), "{}", h.text);
     }
 
     #[test]

@@ -159,18 +159,28 @@ pub struct InitArgs {
 #[derive(Args, Debug)]
 pub struct EnrollArgs {
     /// Device to enroll: a path such as /dev/sda1, UUID=..., or PARTUUID=...
-    #[arg(value_name = "DEVICE", required_unless_present_any = ["recommended", "efivars"],
-          conflicts_with_all = ["recommended", "efivars"])]
+    /// With --recommended: the whole disk, such as /dev/nvme0n1
+    #[arg(
+        value_name = "DEVICE",
+        required_unless_present = "efivars",
+        conflicts_with = "efivars"
+    )]
     pub device: Option<String>,
     /// How to measure the device
-    #[arg(long, value_enum, default_value_t = KindArg::Auto)]
+    #[arg(long, value_enum, default_value_t = KindArg::Auto, conflicts_with = "recommended")]
     pub kind: KindArg,
     /// Name for the new target (default: derived from the device)
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", conflicts_with = "recommended")]
     pub name: Option<String>,
-    /// Enroll everything suggested on this disk (see `bootwarden devices`)
-    #[arg(long, value_name = "DISK", conflicts_with = "efivars")]
-    pub recommended: Option<String>,
+    /// Enroll everything suggested on the disk DEVICE (see `bootwarden
+    /// devices`); targets already enrolled are left as they are
+    #[arg(long, conflicts_with = "efivars")]
+    pub recommended: bool,
+    /// With --recommended: also measure every byte of the boot filesystems
+    /// (raw targets), which closes what file mode cannot see. Needs the
+    /// installed system to mount /boot and the ESP read-only
+    #[arg(long, requires = "recommended")]
+    pub strict: bool,
     /// Enroll the machine's UEFI variables (noisy; read the documentation)
     #[arg(long)]
     pub efivars: bool,
@@ -227,6 +237,10 @@ pub enum Command {
     /// with nothing on the internal disk mounted.
     #[command(after_help = "EXAMPLES:
   bootwarden enroll --recommended /dev/nvme0n1      everything marked * on that disk
+  bootwarden enroll --recommended --strict /dev/nvme0n1
+                                                    the same, plus raw targets for /boot
+                                                    and the ESP (they must be mounted
+                                                    read-only in the installed system)
   bootwarden enroll /dev/nvme0n1p2                  one device, kind chosen automatically
   bootwarden enroll /dev/nvme0n1p2 --kind raw --name boot-raw
   bootwarden enroll PARTUUID=0a1b2c3d-...           by identifier
@@ -511,7 +525,7 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
         out!("{line}{mount_note}");
     }
     out!();
-    out!("What can be enrolled (* = recommended):");
+    out!("What can be enrolled (* = recommended, + = added by --strict):");
     if cands.is_empty() {
         out!("  nothing found");
     }
@@ -522,7 +536,13 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
         );
         out!(
             "  {} {:<20} --kind {:<12} {}",
-            if c.recommended { "*" } else { " " },
+            if c.recommended {
+                "*"
+            } else if c.strict {
+                "+"
+            } else {
+                " "
+            },
             sanitize(&path),
             c.kind.name(),
             c.reason
@@ -575,10 +595,21 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
         out!(
             "Next step: record the baseline of the internal disk (check that it is the right one):"
         );
-        for d in recommended_disks {
+        for d in &recommended_disks {
             out!(
                 "  bootwarden enroll --recommended {}",
                 sanitize(&d.path.to_string_lossy())
+            );
+        }
+        if cands.iter().any(|c| c.strict) {
+            out!();
+            out!(
+                "--strict also measures every byte of /boot and the ESP, which closes what file \
+                 mode cannot see."
+            );
+            out!(
+                "It needs the installed system to mount them read-only (README: \"Harden the \
+                 installed system\"); otherwise every boot shows a mismatch."
             );
         }
     }
@@ -600,7 +631,7 @@ fn enroll_one(
     listing: &Listing,
     what: &Enrollment<'_>,
     notes: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<String> {
     let label = what.dev.map_or_else(
         || "UEFI variables".to_owned(),
         |d| d.path.display().to_string(),
@@ -624,32 +655,29 @@ fn enroll_one(
         }
     }
     ops::push_distinct(notes, enrolled.notes);
-    Ok(())
+    Ok(enrolled.name)
 }
 
 fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
     ctx.require_root()?;
-    let recommended = args.recommended.is_some();
-    if recommended && (args.name.is_some() || args.kind != KindArg::Auto) {
-        return Err(Error::new(
-            ErrorKind::Usage,
-            "--recommended cannot be combined with --name or --kind",
-        ));
-    }
+    let recommended = args.recommended;
     // Find the devices before asking for the password, so that a typo in
     // a device name is reported at once.
     let listing = Listing::take(ctx.sys.as_ref())?;
     let name = args.name.as_deref();
-    // What to enroll: (device, kind, name, what it covers).
+    // What to enroll: (device, kind, name, what it covers, added by
+    // --strict).
     type Pick<'a> = (
         Option<&'a BlockDevice>,
         TargetKind,
         Option<&'a str>,
         Option<String>,
+        bool,
     );
+    let mut strict_offered = false;
     let picks: Vec<Pick> = if args.efivars {
-        vec![(None, TargetKind::EfiVars, name, None)]
-    } else if let Some(disk_spec) = &args.recommended {
+        vec![(None, TargetKind::EfiVars, name, None, false)]
+    } else if let Some(disk_spec) = args.device.as_ref().filter(|_| recommended) {
         let disk = listing.find(disk_spec)?;
         if !disk.is_top_level() {
             return Err(Error::new(
@@ -664,17 +692,21 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
             ));
         }
         let subtree = device::subtree_of(&listing.devices, disk);
-        let picks: Vec<_> = ops::candidates(&listing.devices, &listing.mounts, false)
+        let on_disk: Vec<ops::Candidate> =
+            ops::candidates(&listing.devices, &listing.mounts, false)
+                .into_iter()
+                .filter(|c| {
+                    c.device(&listing.devices)
+                        .is_some_and(|dev| subtree.iter().any(|d| d.kname == dev.kname))
+                })
+                .collect();
+        strict_offered = on_disk.iter().any(|c| c.strict);
+        let picks: Vec<_> = on_disk
             .into_iter()
-            .filter(|c| c.recommended)
+            .filter(|c| c.recommended || (args.strict && c.strict))
             .filter_map(|c| {
                 let dev = c.device(&listing.devices)?;
-                subtree.iter().any(|d| d.kname == dev.kname).then_some((
-                    Some(dev),
-                    c.kind,
-                    None,
-                    Some(c.reason),
-                ))
+                Some((Some(dev), c.kind, None, Some(c.reason), c.strict))
             })
             .collect();
         if picks.is_empty() {
@@ -698,14 +730,45 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
         picks
     } else if let Some(spec) = &args.device {
         let dev = listing.find(spec)?;
-        vec![(Some(dev), args.kind.resolve(dev)?, name, None)]
+        vec![(Some(dev), args.kind.resolve(dev)?, name, None, false)]
     } else {
         Vec::new()
     };
     let mut session = ctx.open()?;
     let mut failures = 0;
+    let mut enrolled = 0;
+    let mut strict_names = Vec::new();
     let mut notes = Vec::new();
-    for (dev, kind, name, covers) in picks {
+    for (dev, kind, name, covers, strict) in picks {
+        // Measuring again what is already enrolled would only end in a
+        // refusal; with --recommended, enrolling again just adds what is new
+        // (for example the raw targets of --strict).
+        if let Some(t) = ops::enrolled_as(&session.data.targets, &listing.devices, dev, kind) {
+            let msg = format!(
+                "{} is already enrolled as target '{}' ({}). To store its current state as the \
+                 new baseline, run `bootwarden accept {}`",
+                dev.map_or_else(
+                    || "UEFI variables".to_owned(),
+                    |d| d.path.display().to_string()
+                ),
+                t.name,
+                kind.name(),
+                t.name
+            );
+            if !recommended {
+                return Err(Error::new(ErrorKind::Usage, msg));
+            }
+            out!(
+                "Already enrolled: '{}' ({}): {}",
+                t.name,
+                kind.name(),
+                dev.map_or_else(String::new, |d| sanitize(&d.path.to_string_lossy()))
+            );
+            if strict {
+                strict_names.push(t.name.clone());
+            }
+            continue;
+        }
         let what = Enrollment {
             dev,
             kind,
@@ -713,7 +776,12 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
             covers: covers.as_deref(),
         };
         match enroll_one(ctx, &mut session, &listing, &what, &mut notes) {
-            Ok(()) => {}
+            Ok(target) => {
+                enrolled += 1;
+                if strict {
+                    strict_names.push(target);
+                }
+            }
             // A single target's failure is the command's failure. Of the
             // recommended set, the others are still enrolled.
             Err(e) if !recommended || e.kind() == ErrorKind::Interrupted => return Err(e),
@@ -727,11 +795,27 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
             }
         }
     }
-    session.save()?;
+    if enrolled > 0 {
+        session.save()?;
+    }
+    if args.strict {
+        // The strict summary says what these notes say, in two lines.
+        let covered = [
+            format!("note: {}", ops::FILE_MODE_NOTE),
+            format!("note: {}", ops::RAW_FS_NOTE),
+        ];
+        notes.retain(|n| !covered.contains(n));
+    }
     if !notes.is_empty() {
         out!();
         for n in &notes {
             out!("{n}");
+        }
+    }
+    if !strict_names.is_empty() {
+        out!();
+        for line in ops::strict_summary(&strict_names) {
+            out!("{line}");
         }
     }
     out!();
@@ -743,10 +827,25 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
         );
         return Ok(EXIT_ERROR);
     }
+    if enrolled == 0 {
+        out!("Nothing new to enroll: everything selected is already enrolled.");
+        return Ok(EXIT_MATCH);
+    }
     out!(
         "Saved. Run `bootwarden verify` now to confirm {} matches.",
         if recommended { "everything" } else { "it" }
     );
+    if strict_offered
+        && !args.strict
+        && let Some(disk) = &args.device
+    {
+        out!(
+            "Stronger, once the installed system mounts /boot and the ESP read-only: \
+             `bootwarden enroll --recommended --strict {}` (README: \"Harden the installed \
+             system\").",
+            sanitize(disk)
+        );
+    }
     Ok(EXIT_MATCH)
 }
 
@@ -848,6 +947,9 @@ fn print_report(report: &Report, detail: Detail) {
         out!("{}", target_line(t));
         if let Verdict::Mismatch(d) = &t.verdict {
             print_diff(&t.name, d, detail);
+        }
+        if let Some(n) = t.files_match_note() {
+            out!("    {n}");
         }
         print_notes(&t.warnings, &[]);
     }
@@ -1493,12 +1595,38 @@ mod tests {
         // Enroll needs something to enroll, and only one mode at a time.
         assert!(!ok(&["bootwarden", "enroll"]));
         assert!(!ok(&["bootwarden", "enroll", "/dev/sda1", "--efivars"]));
+        assert!(ok(&[
+            "bootwarden",
+            "enroll",
+            "--recommended",
+            "--strict",
+            "/dev/sda"
+        ]));
+        assert!(ok(&[
+            "bootwarden",
+            "enroll",
+            "/dev/sda",
+            "--recommended",
+            "--strict"
+        ]));
+        assert!(!ok(&["bootwarden", "enroll", "--strict", "/dev/sda"]));
+        assert!(!ok(&["bootwarden", "enroll", "--recommended"]));
+        assert!(!ok(&["bootwarden", "enroll", "--recommended", "--efivars"]));
         assert!(!ok(&[
             "bootwarden",
             "enroll",
-            "/dev/sda1",
             "--recommended",
-            "/dev/sda"
+            "/dev/sda",
+            "--name",
+            "x"
+        ]));
+        assert!(!ok(&[
+            "bootwarden",
+            "enroll",
+            "--recommended",
+            "/dev/sda",
+            "--kind",
+            "raw"
         ]));
         assert!(!ok(&[
             "bootwarden",

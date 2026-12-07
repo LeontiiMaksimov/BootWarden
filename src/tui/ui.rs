@@ -392,7 +392,10 @@ fn target_detail(app: &App, t: &Target) -> String {
                     .as_ref()
                     .map(|m| m.summary())
                     .unwrap_or_default(),
-                Verdict::Mismatch(d) => d.summary(),
+                Verdict::Mismatch(d) => match &r.files_match {
+                    Some(f) => format!("{}; the files match ('{f}')", d.summary()),
+                    None => d.summary(),
+                },
                 Verdict::Error { message, .. } => sanitize(message),
             };
             if !r.untrusted.is_empty() {
@@ -639,6 +642,9 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, target_id: u32, scroll: usi
                         t.kind.name(),
                         t.kind.legitimate_changes()
                     )));
+                    if let Some(n) = r.files_match_note() {
+                        lines.push(Line::styled(n, level_fg(Level::Warn)));
+                    }
                     lines.push(Line::default());
                     // Diff lines are already escaped by their producers.
                     lines.extend(d.lines(true).into_iter().map(Line::from));
@@ -715,7 +721,7 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
             .map(Line::from)
             .collect()
     };
-    let status_height = (status.len() as u16).clamp(1, 4);
+    let status_height = (status.len() as u16).clamp(1, area.height.saturating_sub(8).clamp(1, 8));
     let [body, status_area, keys_area] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(status_height),
@@ -735,7 +741,13 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
             };
             Row::new(vec![
                 Cell::from(mark),
-                Cell::from(if r.candidate.recommended { "*" } else { "" }),
+                Cell::from(if r.candidate.recommended {
+                    "*"
+                } else if r.candidate.strict {
+                    "+"
+                } else {
+                    ""
+                }),
                 Cell::from(r.candidate.kind.name()),
                 Cell::from(sanitize(&r.device_desc)),
                 Cell::from(sanitize(&r.candidate.reason)),
@@ -758,7 +770,7 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
     )
     .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
     .highlight_symbol("> ")
-    .block(Block::bordered().title(" Enroll: choose what to protect (* = recommended) "));
+    .block(Block::bordered().title(" Enroll: what to protect (* recommended, + strict) "));
     let mut state = TableState::default();
     if !rows.is_empty() {
         state.select(Some((*selected).min(rows.len() - 1)));
@@ -766,7 +778,7 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(table, body, &mut state);
     f.render_widget(Paragraph::new(status), status_area);
     f.render_widget(
-        Paragraph::new("Space: select  r: select recommended  Enter: enroll selected  Esc: back")
+        Paragraph::new("Space: select  r: recommended  s: +strict  Enter: enroll  Esc: back")
             .style(keys_style()),
         keys_area,
     );
@@ -890,7 +902,8 @@ const HELP: &[&str] = &[
     "Enter   details of the selected target, including every changed file",
     "a       measure the selected target and, after you type ACCEPT, store the result as its \
      new baseline",
-    "e       enroll new targets",
+    "e       enroll new targets (r selects the recommended set, s adds the raw targets of \
+     --strict)",
     "d       remove the selected target (you type REMOVE to confirm)",
     "?       this help",
     "q, Esc  quit (or go back); Ctrl-C quits from anywhere",

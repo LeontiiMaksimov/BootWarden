@@ -55,6 +55,9 @@ pub struct CandidateList {
     pub candidates: Vec<Candidate>,
     /// Why disks with something to enroll have no recommendation.
     pub excluded: Vec<String>,
+    /// What the recommended targets leave out (see
+    /// [`crate::ops::uncovered_notes`]).
+    pub uncovered: Vec<String>,
 }
 
 /// One row of the enrollment screen.
@@ -626,6 +629,13 @@ impl App {
                 }
                 None
             }
+            // The same set as `enroll --recommended --strict`.
+            KeyCode::Char('s') => {
+                for (c, r) in checked.iter_mut().zip(rows.iter()) {
+                    *c = (r.candidate.recommended || r.candidate.strict) && !r.already_enrolled;
+                }
+                None
+            }
             KeyCode::Enter => {
                 let picked: Vec<EnrollRow> = rows
                     .iter()
@@ -636,7 +646,8 @@ impl App {
                 if picked.is_empty() {
                     self.set_status(
                         Level::Warn,
-                        "Nothing selected. Space selects, r selects the recommended set.",
+                        "Nothing selected. Space selects, r selects the recommended set, s the \
+                         recommended set with --strict.",
                     );
                     return None;
                 }
@@ -913,6 +924,7 @@ impl App {
             devices,
             candidates,
             excluded,
+            uncovered,
         } = match result {
             Ok(found) => found,
             Err(e) => {
@@ -947,8 +959,18 @@ impl App {
         } else {
             "Space selects a row, r selects everything recommended (*), Enter enrolls.".to_owned()
         };
+        if rows.iter().any(|r| r.candidate.strict) {
+            status.push_str(
+                " s also selects the raw targets marked + (--strict): every byte of /boot and the \
+                 ESP, for an installed system that mounts them read-only (README: \"Harden the \
+                 installed system\").",
+            );
+        }
         if !excluded.is_empty() {
             status.push_str(&format!(" Not recommended: {}.", excluded.join("; ")));
+        }
+        if !uncovered.is_empty() {
+            status.push_str(&format!(" Not covered: {}.", uncovered.join("; ")));
         }
         self.mode = Mode::Enroll {
             rows,
@@ -996,10 +1018,14 @@ impl App {
         let mut lines = Vec::new();
         let mut notes = Vec::new();
         let (mut ok, mut failed) = (0usize, 0usize);
+        let mut strict_names = Vec::new();
         for (row, result) in results {
             match result.and_then(|p| p.enroll_into(&mut session.data, None, now)) {
                 Ok(report) => {
                     ok += 1;
+                    if row.candidate.strict {
+                        strict_names.push(report.name.clone());
+                    }
                     lines.extend(report.lines);
                     crate::ops::push_distinct(&mut notes, report.notes);
                 }
@@ -1014,6 +1040,15 @@ impl App {
                 }
             }
             lines.push(String::new());
+        }
+        if !strict_names.is_empty() {
+            // The strict summary says what these notes say.
+            let covered = [
+                format!("note: {}", crate::ops::FILE_MODE_NOTE),
+                format!("note: {}", crate::ops::RAW_FS_NOTE),
+            ];
+            notes.retain(|n| !covered.contains(n));
+            notes.extend(crate::ops::strict_summary(&strict_names));
         }
         lines.extend(notes);
         let saved = ok == 0 || self.save_or_revert(before);
@@ -1124,10 +1159,17 @@ pub fn run_job(
                             .map(|why| format!("{}: {why}", top.path.display()))
                     })
                     .collect();
+                let uncovered = listing
+                    .devices
+                    .iter()
+                    .filter(|top| top.is_top_level())
+                    .flat_map(|top| crate::ops::uncovered_notes(&listing.devices, top))
+                    .collect();
                 CandidateList {
                     devices: listing.devices,
                     candidates,
                     excluded,
+                    uncovered,
                 }
             });
             send(WorkerMsg::Candidates(result));

@@ -21,10 +21,36 @@ use std::sync::atomic::AtomicBool;
 
 /// Shown when a filesystem is enrolled in file mode: what it does not cover.
 pub const FILE_MODE_NOTE: &str = "file mode compares the files as the Linux kernel shows them. \
-     Boot loaders and firmware read the filesystem with their own drivers, and a crafted \
-     filesystem can show them different files than Linux sees (docs/THREAT_MODEL.md, \
-     \"Gaps in what is measured\"). If the installed system mounts this filesystem read-only, \
-     enroll it with --kind raw as well: raw mode covers every byte";
+     A boot loader reads the filesystem with its own driver, and a crafted filesystem can show \
+     it other files (docs/THREAT_MODEL.md, \"Gaps in what is measured\"). A raw target on the \
+     same partition closes this gap if the installed system mounts it read-only (README: \
+     \"Harden the installed system\")";
+
+/// Shown when a filesystem is enrolled in raw mode.
+pub const RAW_FS_NOTE: &str = "raw mode on a filesystem: any read-write mount (every normal \
+     boot, for /boot on ext4) changes its bytes and shows as a mismatch, even when no file \
+     changed. Mount it read-only in the installed system";
+
+/// What `--strict` adds and what it requires, for the raw targets `names`.
+/// Two lines, shown after a strict enrollment.
+pub fn strict_summary(names: &[String]) -> [String; 2] {
+    let quoted: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    [
+        format!(
+            "Strict: {} cover{} every byte of {}, including what file mode cannot see.",
+            quoted.join(", "),
+            if names.len() == 1 { "s" } else { "" },
+            if names.len() == 1 {
+                "that boot filesystem"
+            } else {
+                "these boot filesystems"
+            }
+        ),
+        "They stay MATCH only if the installed system mounts /boot and the ESP read-only (ro in \
+         /etc/fstab; remount read-write only to update). README: \"Harden the installed system\"."
+            .to_owned(),
+    ]
+}
 
 /// Filesystems up to this size are suggested as "probably /boot".
 const SMALL_FS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -37,6 +63,9 @@ pub struct Candidate {
     pub kind: TargetKind,
     /// True if enrolling this is suggested for a typical setup.
     pub recommended: bool,
+    /// True if `enroll --recommended --strict` enrolls it in addition to the
+    /// recommended set: a raw target on a recommended boot filesystem.
+    pub strict: bool,
     /// Why it is listed.
     pub reason: String,
     /// Name proposed for the target.
@@ -143,6 +172,7 @@ pub fn candidates(
                 kname: Some(top.kname.clone()),
                 kind: TargetKind::DiskHead,
                 recommended: rec(true),
+                strict: false,
                 reason: "MBR boot code, partition table and the gap before the first partition"
                     .to_owned(),
                 suggested_name: "disk-head".to_owned(),
@@ -153,6 +183,7 @@ pub fn candidates(
                 kname: Some(top.kname.clone()),
                 kind: TargetKind::BackupGpt,
                 recommended: rec(true),
+                strict: false,
                 reason: "backup partition table at the end of the disk".to_owned(),
                 suggested_name: "backup-gpt".to_owned(),
             });
@@ -170,6 +201,7 @@ pub fn candidates(
                     kname: Some(dev.kname.clone()),
                     kind: TargetKind::Raw,
                     recommended: rec(true),
+                    strict: false,
                     reason: "BIOS boot partition (bootloader core image)".to_owned(),
                     suggested_name: "bios-boot".to_owned(),
                 });
@@ -180,11 +212,14 @@ pub fn candidates(
                     kname: Some(dev.kname.clone()),
                     kind: TargetKind::LuksHeader,
                     recommended: rec(true),
+                    strict: false,
                     reason: "LUKS header and keyslots".to_owned(),
                     suggested_name: "luks-header".to_owned(),
                 });
                 continue;
             }
+            // The name of a recommended boot filesystem on this device.
+            let mut boot_fs: Option<String> = None;
             if let Some(fs) = fstype.filter(|fs| SUPPORTED_FILESYSTEMS.contains(fs))
                 && dev.uuid.is_some()
             {
@@ -196,7 +231,7 @@ pub fn candidates(
                         "extended boot loader partition".to_owned(),
                         "boot".to_owned(),
                     )
-                } else if dev.size <= SMALL_FS_BYTES {
+                } else if dev.size <= SMALL_FS_BYTES && !excluded {
                     (
                         true,
                         format!(
@@ -212,20 +247,38 @@ pub fn candidates(
                         name_from_label(dev, &dev.kname),
                     )
                 };
+                if recommended {
+                    boot_fs = Some(name.clone());
+                }
                 out.push(Candidate {
                     kname: Some(dev.kname.clone()),
                     kind: TargetKind::Files,
                     recommended: rec(recommended),
+                    strict: false,
                     reason,
                     suggested_name: name,
                 });
             }
-            if is_part && dev.size <= SMALL_FS_BYTES && dev.size > 0 {
+            if let Some(name) = boot_fs.filter(|_| is_part) {
+                // Closes what file mode cannot see (a crafted filesystem that
+                // shows a boot loader other files than Linux), at the price
+                // of needing the filesystem mounted read-only in between.
                 out.push(Candidate {
                     kname: Some(dev.kname.clone()),
                     kind: TargetKind::Raw,
                     recommended: false,
-                    reason: "every byte of the partition (strict; changes on any read-write mount)"
+                    strict: rec(true),
+                    reason: "every byte of that filesystem (--strict; needs it mounted read-only)"
+                        .to_owned(),
+                    suggested_name: format!("{name}-raw"),
+                });
+            } else if is_part && dev.size <= SMALL_FS_BYTES && dev.size > 0 {
+                out.push(Candidate {
+                    kname: Some(dev.kname.clone()),
+                    kind: TargetKind::Raw,
+                    recommended: false,
+                    strict: false,
+                    reason: "every byte of the partition (changes on any read-write mount)"
                         .to_owned(),
                     suggested_name: format!("{}-raw", dev.kname),
                 });
@@ -237,6 +290,7 @@ pub fn candidates(
             kname: None,
             kind: TargetKind::EfiVars,
             recommended: false,
+            strict: false,
             reason: "UEFI boot entries and Secure Boot state (noisy; read the documentation first)"
                 .to_owned(),
             suggested_name: "efivars".to_owned(),
@@ -342,6 +396,8 @@ pub fn note_lines(warnings: &[String], untrusted: &[String]) -> Vec<String> {
 /// What an enrollment reports to the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Enrolled {
+    /// The new target's name.
+    pub name: String,
     /// What was enrolled and how it is recognised.
     pub lines: Vec<String>,
     /// Trust problems and other notes (see [`note_lines`]). The same note
@@ -388,7 +444,7 @@ impl Prepared {
             self.measurement,
             now,
         )?;
-        Ok(Enrolled { lines, notes })
+        Ok(Enrolled { name, lines, notes })
     }
 }
 
@@ -488,11 +544,7 @@ pub fn prepare_enroll(
                     .as_deref()
                     .is_some_and(|fs| SUPPORTED_FILESYSTEMS.contains(&fs))
             {
-                warnings.push(
-                    "raw mode on a filesystem: any read-write mount (every normal boot, for /boot \
-                     on ext4) changes the content and will show as a mismatch"
-                        .to_owned(),
-                );
+                warnings.push(RAW_FS_NOTE.to_owned());
             }
             (locator, dev.describe())
         }
@@ -657,7 +709,15 @@ mod tests {
         let esp = find(&c, "sda2", TargetKind::Files).unwrap();
         assert!(esp.recommended);
         assert_eq!(esp.suggested_name, "esp");
-        assert!(!find(&c, "sda2", TargetKind::Raw).unwrap().recommended);
+        // Raw companions of the boot filesystems: the strict set.
+        let esp_raw = find(&c, "sda2", TargetKind::Raw).unwrap();
+        assert!(!esp_raw.recommended && esp_raw.strict);
+        assert_eq!(esp_raw.suggested_name, "esp-raw");
+        let boot_raw = find(&c, "sda3", TargetKind::Raw).unwrap();
+        assert!(boot_raw.strict);
+        assert_eq!(boot_raw.suggested_name, "boot!-raw");
+        // Nothing else is in the strict set.
+        assert_eq!(c.iter().filter(|c| c.strict).count(), 2, "{c:?}");
         let boot = find(&c, "sda3", TargetKind::Files).unwrap();
         assert!(boot.recommended);
         assert_eq!(boot.suggested_name, "boot!");
@@ -676,7 +736,9 @@ mod tests {
         // The removable stick is listed, never recommended.
         assert!(!find(&c, "sdb", TargetKind::DiskHead).unwrap().recommended);
         assert!(find(&c, "sdb", TargetKind::BackupGpt).is_none());
-        assert!(!find(&c, "sdb1", TargetKind::Files).unwrap().recommended);
+        let stick = find(&c, "sdb1", TargetKind::Files).unwrap();
+        assert!(!stick.recommended && !stick.strict);
+        assert!(!stick.reason.contains("/boot"), "{}", stick.reason);
         // Optical drives and empty devices are skipped.
         assert!(
             !c.iter()
@@ -704,7 +766,7 @@ mod tests {
         let mounts =
             crate::device::parse_mountinfo("36 1 0:40 / /mnt rw - ext4 /dev/sda5 rw\n").unwrap();
         let c = candidates(&devs, &mounts, false);
-        assert!(!c.iter().any(|c| c.recommended), "{c:?}");
+        assert!(!c.iter().any(|c| c.recommended || c.strict), "{c:?}");
         // Still listed, so that it can be enrolled on purpose.
         assert!(find(&c, "sda2", TargetKind::Files).is_some());
         let sda = devs.iter().find(|d| d.kname == "sda").unwrap();
