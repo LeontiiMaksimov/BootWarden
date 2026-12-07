@@ -796,12 +796,20 @@ pub fn find_by_spec<'a>(devices: &'a [BlockDevice], spec: &str) -> Result<&'a Bl
     let pick = |matches: Vec<&'a BlockDevice>| match matches.len() {
         0 => Err(Error::new(
             ErrorKind::NotFound,
-            format!("no block device matches '{}'", crate::util::sanitize(spec)),
+            format!(
+                "no block device matches '{}'. Run `bootwarden devices` to see the names of the \
+                 disks and partitions on this machine",
+                crate::util::sanitize(spec)
+            ),
         )),
         1 => Ok(matches[0]),
         n => Err(Error::new(
             ErrorKind::Ambiguous,
-            format!("{n} block devices match '{}'", crate::util::sanitize(spec)),
+            format!(
+                "{n} block devices match '{}', so BootWarden will not pick one. Name the device \
+                 by its path instead (see `bootwarden devices`)",
+                crate::util::sanitize(spec)
+            ),
         )),
     };
     if let Some(u) = spec.strip_prefix("UUID=") {

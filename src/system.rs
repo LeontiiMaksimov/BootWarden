@@ -97,11 +97,25 @@ pub(crate) fn tool(program: &str) -> Command {
     cmd
 }
 
+/// Why an external tool could not be started, with the package to
+/// install when it is missing.
+pub(crate) fn cannot_run(program: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "the program `{program}` was not found. BootWarden needs lsblk, blkid and blockdev \
+             from util-linux (the BusyBox versions lack options it uses). Install util-linux \
+             on the live system, for example `xbps-install util-linux` on Void Linux"
+        )
+    } else {
+        format!("cannot run {program}: {}", crate::error::io_text(e))
+    }
+}
+
 fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     let out = tool(program)
         .args(args)
         .output()
-        .map_err(|e| Error::new(ErrorKind::Device, format!("cannot run {program}: {e}")))?;
+        .map_err(|e| Error::new(ErrorKind::Device, cannot_run(program, &e)))?;
     if !out.status.success() {
         return Err(Error::new(
             ErrorKind::Device,
@@ -209,7 +223,7 @@ fn probe_devices(devices: &mut [BlockDevice]) {
 fn probe_outcome(out: std::io::Result<std::process::Output>) -> device::Probe {
     let out = match out {
         Ok(o) => o,
-        Err(e) => return device::Probe::Failed(format!("cannot run blkid: {e}")),
+        Err(e) => return device::Probe::Failed(cannot_run("blkid", &e)),
     };
     match out.status.code() {
         Some(0) => device::Probe::Found(device::parse_blkid_export(&String::from_utf8_lossy(
@@ -504,6 +518,8 @@ mod tests {
     fn external_tool_failure_is_a_device_error() {
         let e = run_tool("bootwarden-no-such-tool", &[]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Device);
+        assert!(e.to_string().contains("install"), "{e}");
+        assert!(e.to_string().contains("util-linux"), "{e}");
         let e = run_tool("false", &[]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Device);
     }

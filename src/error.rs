@@ -66,7 +66,10 @@ impl Error {
 
     /// Build an [`ErrorKind::Io`] error that names what was being done.
     pub fn io(context: impl AsRef<str>, err: io::Error) -> Self {
-        Self::new(ErrorKind::Io, format!("{}: {}", context.as_ref(), err))
+        Self::new(
+            ErrorKind::Io,
+            format!("{}: {}", context.as_ref(), io_text(&err)),
+        )
     }
 
     /// The classification of this error.
@@ -93,3 +96,51 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// An I/O error in plain words, without the bare error number, and with the
+/// usual next step where there is an obvious one.
+pub fn io_text(err: &io::Error) -> String {
+    use io::ErrorKind as K;
+    match err.kind() {
+        K::PermissionDenied => "permission denied (run BootWarden as root)".to_owned(),
+        K::NotFound => "no such file or directory".to_owned(),
+        K::AlreadyExists => "it already exists".to_owned(),
+        K::ReadOnlyFilesystem => "the filesystem is read-only".to_owned(),
+        K::StorageFull => "no space left on the device".to_owned(),
+        K::OutOfMemory => "not enough memory".to_owned(),
+        K::NotADirectory => "a part of the path is not a directory".to_owned(),
+        K::IsADirectory => "it is a directory, not a file".to_owned(),
+        K::Interrupted => "interrupted".to_owned(),
+        _ => match err.raw_os_error() {
+            Some(code) => {
+                // "Input/output error (os error 5)" -> "input/output error (errno 5)"
+                let text = err.to_string();
+                let text = text.split(" (os error").next().unwrap_or(&text).to_owned();
+                let mut chars = text.chars();
+                let text = match chars.next() {
+                    Some(c) => c.to_lowercase().chain(chars).collect(),
+                    None => text,
+                };
+                format!("{text} (errno {code})")
+            }
+            None => err.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_errors_are_plain_words() {
+        let e = Error::io("cannot open store /x", io::Error::from_raw_os_error(13));
+        assert_eq!(
+            e.to_string(),
+            "cannot open store /x: permission denied (run BootWarden as root)"
+        );
+        let t = io_text(&io::Error::from_raw_os_error(5));
+        assert_eq!(t, "input/output error (errno 5)");
+        assert!(!io_text(&io::Error::from_raw_os_error(2)).contains("os error"));
+    }
+}

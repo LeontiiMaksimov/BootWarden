@@ -62,7 +62,12 @@ fn read_limited(mut r: impl Read, what: &str) -> Result<Zeroizing<String>> {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(pw_err(format!("cannot read password from {what}: {e}"))),
+            Err(e) => {
+                return Err(pw_err(format!(
+                    "cannot read password from {what}: {}",
+                    crate::error::io_text(&e)
+                )));
+            }
         };
         let take = n.min(LIMIT - buf.len());
         buf.extend_from_slice(&chunk[..take]);
@@ -72,8 +77,13 @@ fn read_limited(mut r: impl Read, what: &str) -> Result<Zeroizing<String>> {
 
 /// Read a password from the first line of a file.
 pub fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
-    let f = File::open(path)
-        .map_err(|e| pw_err(format!("cannot open password file {}: {e}", path.display())))?;
+    let f = File::open(path).map_err(|e| {
+        pw_err(format!(
+            "cannot open password file {}: {}",
+            path.display(),
+            crate::error::io_text(&e)
+        ))
+    })?;
     read_limited(f, &path.display().to_string())
 }
 
@@ -81,8 +91,12 @@ pub fn read_password_file(path: &Path) -> Result<Zeroizing<String>> {
 /// descriptor (a pipe or a regular file).
 pub fn read_password_fd(fd: u32) -> Result<Zeroizing<String>> {
     let path = format!("/proc/self/fd/{fd}");
-    let f =
-        File::open(&path).map_err(|e| pw_err(format!("cannot read file descriptor {fd}: {e}")))?;
+    let f = File::open(&path).map_err(|e| {
+        pw_err(format!(
+            "cannot read file descriptor {fd}: {}",
+            crate::error::io_text(&e)
+        ))
+    })?;
     read_limited(f, &format!("file descriptor {fd}"))
 }
 
@@ -103,11 +117,11 @@ fn open_tty() -> Result<File> {
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|e| {
-            pw_err(format!(
-                "no terminal available to ask for the password ({e}); \
-                 use --password-file or --password-fd"
-            ))
+        .map_err(|_| {
+            pw_err(
+                "there is no terminal to ask for the password on (is this running from a \
+                 script?); use --password-file FILE or --password-fd FD",
+            )
         })
 }
 
@@ -201,10 +215,11 @@ pub fn prompt_line(prompt: &str) -> Result<String> {
         .read(true)
         .write(true)
         .open("/dev/tty")
-        .map_err(|e| {
+        .map_err(|_| {
             Error::new(
                 ErrorKind::Usage,
-                format!("confirmation needed but no terminal is available ({e}); use --yes to confirm non-interactively"),
+                "a confirmation is needed, but there is no terminal to ask on; nothing was \
+                 changed. Run the command in a terminal, or add --yes to confirm without review",
             )
         })?;
     let io = |e: std::io::Error| Error::io("terminal error", e);

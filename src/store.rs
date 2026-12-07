@@ -107,13 +107,23 @@ impl KdfParams {
 
     /// Bounds applied when a store is created or re-keyed.
     pub fn check_for_creation(&self) -> Result<()> {
-        self.check_readable()
-            .map_err(|_| Error::new(ErrorKind::Usage, "key derivation parameters out of range"))?;
+        self.check_readable().map_err(|_| {
+            Error::new(
+                ErrorKind::Usage,
+                format!(
+                    "key derivation settings out of range: --kdf-memory-mib must be at most \
+                         {} and --kdf-passes at most {}",
+                    Self::MAX_M_COST_KIB / 1024,
+                    Self::MAX_T_COST
+                ),
+            )
+        })?;
         if self.m_cost_kib < Self::MIN_M_COST_KIB || self.t_cost < Self::MIN_T_COST {
             return Err(Error::new(
                 ErrorKind::Usage,
                 format!(
-                    "key derivation parameters are below the floor ({} MiB memory, {} passes)",
+                    "key derivation settings too weak: use at least --kdf-memory-mib {} and \
+                     --kdf-passes {}",
                     Self::MIN_M_COST_KIB / 1024,
                     Self::MIN_T_COST
                 ),
@@ -151,10 +161,22 @@ impl StoreKey {
         argon
             .hash_password_into(password, salt, key.as_mut())
             .map_err(|e| {
-                Error::new(
-                    ErrorKind::StoreFormat,
-                    format!("key derivation failed: {e}"),
-                )
+                if e == argon2::Error::OutOfMemory {
+                    Error::new(
+                        ErrorKind::StoreFormat,
+                        format!(
+                            "not enough memory for the key derivation, which needs {} MiB. Close \
+                             other programs or boot the live system with more RAM. A NEW store \
+                             can be created with less: `bootwarden init --kdf-memory-mib 64`",
+                            kdf.m_cost_kib / 1024
+                        ),
+                    )
+                } else {
+                    Error::new(
+                        ErrorKind::StoreFormat,
+                        format!("key derivation failed: {e}"),
+                    )
+                }
             })?;
         Ok(Self(key))
     }
@@ -353,9 +375,17 @@ fn lock_path(path: &Path) -> PathBuf {
 pub fn probe(path: &Path) -> Result<StoreState> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Ok(StoreState::Present),
-        Ok(_) => Err(Error::new(
+        Ok(m) => Err(Error::new(
             ErrorKind::StoreFormat,
-            format!("{} exists but is not a regular file", path.display()),
+            if m.is_dir() {
+                format!(
+                    "{} is a directory. Give the path of the store file itself, for example {}",
+                    path.display(),
+                    path.join("bootwarden.store").display()
+                )
+            } else {
+                format!("{} exists but is not a regular file", path.display())
+            },
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StoreState::Missing {
             backup_exists: backup_path(path).exists(),
@@ -368,7 +398,8 @@ pub fn probe(path: &Path) -> Result<StoreState> {
 pub fn missing_store_message(path: &Path, backup_exists: bool) -> String {
     let mut s = format!(
         "no store found at {}. If you have used BootWarden on this medium before, the store was \
-         deleted, moved, or you are pointing at the wrong path: treat that as suspicious.",
+         deleted, moved, or you are pointing at the wrong path: treat that as suspicious. If \
+         the store is somewhere else, give its path with --store PATH or set BOOTWARDEN_STORE.",
         path.display()
     );
     if backup_exists {
@@ -531,7 +562,8 @@ fn acquire_lock(path: &Path) -> Result<Option<StoreLock>> {
         Err((_, nix::errno::Errno::EWOULDBLOCK)) => Err(Error::new(
             ErrorKind::StoreBusy,
             format!(
-                "the store {} is in use by another BootWarden process",
+                "the store {} is in use by another BootWarden process. Finish or close that \
+                 one (another terminal?) and try again",
                 path.display()
             ),
         )),
