@@ -22,32 +22,53 @@ use std::sync::atomic::AtomicBool;
 /// given.
 pub const DEFAULT_STORE_PATH: &str = "/var/lib/bootwarden/bootwarden.store";
 
-const AFTER_HELP: &str = "\
+/// The long help's closing text, ending with `$tail`.
+macro_rules! after_help {
+    ($tail:literal) => {
+        concat!(
+            "\
 EXIT CODES:
-  0    every enrolled target equals its baseline (or the command succeeded)
+  0    MATCH: every enrolled target equals its baseline (or the command succeeded)
   1    MISMATCH: at least one target differs from its baseline
-  2    invalid command line
-  3    NOT VERIFIED: a target could not be measured completely, not every
-       enrolled target was checked, the environment is not trustworthy, or
-       another error occurred
+  2    invalid command line, or a confirmation was not given
+  3    NOT VERIFIED, PARTIAL MATCH or MATCH, BUT NOT TRUSTWORTHY: a target could
+       not be measured, not every enrolled target was checked, or the disk under
+       test is in use; also any other error
   4    the store could not be opened (missing, wrong password, modified,
        unsupported, in use) or the password was not accepted
   130  interrupted
+Only exit code 0 means go ahead.
 
 STORE LOCATION:
   --store PATH, else $BOOTWARDEN_STORE, else /var/lib/bootwarden/bootwarden.store.
   Keep the store on the live USB, never on the disk being checked.
 
-TYPICAL USE (from the live USB, as root):
-  bootwarden init
-  bootwarden devices
-  bootwarden enroll --recommended /dev/nvme0n1
-  bootwarden verify            # before every boot of the internal disk
-  bootwarden diff boot         # after a mismatch: what changed?
-  bootwarden accept boot       # only after a change you made yourself
+FIRST TIME (from the live USB, as root, nothing on the internal disk mounted):
+  bootwarden init                                choose the store password
+  bootwarden devices                             find the internal disk
+  bootwarden enroll --recommended /dev/nvme0n1   record its baseline
+  bootwarden verify                              must print RESULT: MATCH
 
-Run without a command for the interactive interface.
-Documentation: README.md, docs/THREAT_MODEL.md, docs/DESIGN.md";
+BEFORE EVERY BOOT:
+  bootwarden verify
+
+AFTER A KERNEL OR BOOT LOADER UPDATE YOU MADE:
+  bootwarden verify            reports a MISMATCH: read what changed
+  bootwarden diff boot         every change of target 'boot', with SHA-256 digests
+  bootwarden accept boot       store the new baseline (or: accept --changed)
+
+",
+            $tail,
+            "Documentation: README.md, docs/THREAT_MODEL.md, docs/DESIGN.md"
+        )
+    };
+}
+
+#[cfg(feature = "tui")]
+const AFTER_HELP: &str =
+    after_help!("Run without a command for the interactive interface (it does the same).\n");
+#[cfg(not(feature = "tui"))]
+const AFTER_HELP: &str = after_help!("This build has no interactive interface.\n");
 
 /// Detect tampering with unencrypted boot material (evil maid attacks).
 ///
@@ -126,7 +147,8 @@ impl KindArg {
 
 #[derive(Args, Debug)]
 pub struct InitArgs {
-    /// Argon2id memory cost in MiB (19 to 1024)
+    /// Argon2id memory cost in MiB (19 to 1024). Every unlock needs this much
+    /// free memory; on a live system with little RAM choose less, e.g. 64
     #[arg(long, value_name = "MIB", default_value_t = KdfParams::DEFAULT.m_cost_kib / 1024)]
     pub kdf_memory_mib: u32,
     /// Argon2id passes over memory (2 to 64)
@@ -168,7 +190,8 @@ pub struct VerifyArgs {
     /// this flag, failing to record the run is an error
     #[arg(long)]
     pub no_record: bool,
-    /// Print every difference instead of the first 20 per target
+    /// Print every difference, with SHA-256 digests (default: what changed,
+    /// at most 20 lines per target)
     #[arg(long)]
     pub full: bool,
     /// Print only the final result line
@@ -185,14 +208,35 @@ pub enum Command {
     /// Interactive interface (the default when no command is given)
     Tui,
     /// Create a new, empty store
+    ///
+    /// You choose the store password here (at least 10 characters, different
+    /// from your disk passphrase). Refuses to overwrite an existing store.
+    #[command(after_help = "EXAMPLES:
+  bootwarden --store /mnt/usb/bootwarden.store init
+  bootwarden init --kdf-memory-mib 64      on a live system with little RAM")]
     Init(InitArgs),
     /// List disks and partitions and what could be enrolled
+    ///
+    /// Marks with * what is recommended, explains why a disk has no
+    /// recommendation (removable, or something on it is mounted), and ends
+    /// with the command to enroll the internal disk. Needs no store.
     Devices,
     /// Measure a device and record the result as its baseline
+    ///
+    /// Do this at a moment when you trust the machine, from the live USB,
+    /// with nothing on the internal disk mounted.
+    #[command(after_help = "EXAMPLES:
+  bootwarden enroll --recommended /dev/nvme0n1      everything marked * on that disk
+  bootwarden enroll /dev/nvme0n1p2                  one device, kind chosen automatically
+  bootwarden enroll /dev/nvme0n1p2 --kind raw --name boot-raw
+  bootwarden enroll PARTUUID=0a1b2c3d-...           by identifier
+  bootwarden enroll --efivars                       UEFI variables (optional, noisy)")]
     Enroll(EnrollArgs),
     /// Remove a target and its baseline
+    ///
+    /// The target is no longer checked. Asks you to type REMOVE.
     Remove {
-        /// Name of the target
+        /// Name of the target (see `bootwarden status`)
         target: String,
         /// Do not ask for confirmation
         #[arg(long)]
@@ -200,15 +244,27 @@ pub enum Command {
     },
     /// Measure targets and compare them with their baselines
     ///
-    /// Never changes a baseline. Exit code 0 only if every enrolled target
-    /// was measured completely and equals its baseline.
+    /// Never changes a baseline. Run it before every boot of the internal
+    /// disk. Only RESULT: MATCH (exit code 0) means go ahead.
+    #[command(after_help = "RESULTS AND EXIT CODES:
+  0  MATCH                       every enrolled target equals its baseline
+  1  MISMATCH                    at least one target differs
+  3  NOT VERIFIED                a target could not be measured, or nothing is enrolled
+  3  PARTIAL MATCH               you named targets; the others were not checked
+  3  MATCH, BUT NOT TRUSTWORTHY  the disk under test has mounted filesystems
+  4  the store could not be opened; 130 interrupted
+
+EXAMPLES:
+  bootwarden verify
+  bootwarden verify --quiet || echo \"DO NOT ENTER YOUR PASSPHRASE\"")]
     Verify(VerifyArgs),
     /// Measure one target and list every difference from its baseline
     ///
-    /// Read-only: neither the baseline nor the verification counter changes.
-    /// Exit code 0 if there is no difference, 1 if there is.
+    /// Shows SHA-256 digests to compare with `sha256sum`. Read-only: neither
+    /// the baseline nor the verification counter changes. Exit code 0 if
+    /// there is no difference, 1 if there is, 3 if it cannot be measured.
     Diff {
-        /// Name of the target
+        /// Name of the target (see `bootwarden status`)
         target: String,
     },
     /// Measure targets and store the results as their new baselines
@@ -240,7 +296,7 @@ pub enum Command {
     Status,
     /// Show one target's baseline in full (every path and digest)
     Show {
-        /// Name of the target
+        /// Name of the target (see `bootwarden status`)
         target: String,
     },
     /// Show the history of enrollments, baseline changes and verifications
