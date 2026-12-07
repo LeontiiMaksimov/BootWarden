@@ -129,6 +129,16 @@ adversarial review of version 0.2; the first one was reproduced.
    unless something that runs reads it, but item 1 shows that unmeasured
    metadata can make a boot loader read it.
 
+6. **Unencrypted partitions that no target covers.** A data or swap
+   partition that is not encrypted and not enrolled can be rewritten
+   freely. A second filesystem with the UUID of `/boot` or the ESP is
+   reported as ambiguous, but one with the same label, or one that merely
+   contains the file a boot loader looks for, is not. If your boot loader
+   or initramfs finds filesystems by label (`search --label`, `LABEL=`) or
+   by file (`search --file`), such a partition can stand in for the real
+   one. Use UUIDs in the boot configuration, or encrypt or enroll those
+   partitions.
+
 ## Assumptions
 
 BootWarden's answer can be trusted only if all of these are true.
