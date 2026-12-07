@@ -147,8 +147,11 @@ At run time BootWarden needs:
 - kernel support for the filesystems you enroll in file mode.
 
 Never use a binary built with the `test-seams` feature. That feature exists
-for the test suite, replaces real devices with files, and prints a warning
-on every run. A plain `cargo build --release` does not contain it.
+for the test suite, replaces real devices with files, prints a warning on
+every run and refuses to work on real devices. A plain
+`cargo build --release` does not contain it, but `cargo test --release`
+writes such a binary to `target/release/bootwarden`: run
+`cargo build --release --locked` again before copying the binary.
 
 ## Putting it on a live USB
 

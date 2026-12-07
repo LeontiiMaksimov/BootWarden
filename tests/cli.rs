@@ -187,6 +187,27 @@ fn test_binary_announces_its_seams() {
 }
 
 #[test]
+fn test_binary_refuses_real_devices() {
+    // `cargo test --release` puts this binary at target/release/bootwarden.
+    // Without the simulated device list it must not run against the real
+    // machine, whatever the command.
+    let m = Machine::new("seams-real");
+    m.init();
+    for args in [&["verify"][..], &["devices"], &["status"], &["tui"]] {
+        let mut c = m.cmd();
+        c.env_remove("BOOTWARDEN_TEST_LSBLK");
+        let r = ran(c.args(args).output().unwrap());
+        assert_eq!(r.code, 3, "{args:?}: {}", r.all());
+        assert!(
+            r.stderr.contains("built for the test suite"),
+            "{}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("MATCH"));
+    }
+}
+
+#[test]
 fn help_and_version() {
     let out = ran(Command::new(BIN).arg("--help").output().unwrap());
     assert_eq!(out.code, 0);

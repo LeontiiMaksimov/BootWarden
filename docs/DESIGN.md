@@ -462,7 +462,10 @@ that select it (`BOOTWARDEN_TEST_LSBLK` and others), are compiled only
 under `cfg(test)` or the cargo feature `test-seams`. The feature is
 enabled for `cargo test` through a self dev-dependency and is not part of
 default or release builds; a binary that has it prints a warning on every
-run. The release binary does not contain the variable names.
+run and refuses to run at all unless `BOOTWARDEN_TEST_LSBLK` is set, so it
+never touches real devices. (`cargo test --release` writes such a binary
+to `target/release/bootwarden`.) The release binary does not contain the
+variable names.
 
 ## 9. Dependencies
 

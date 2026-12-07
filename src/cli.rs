@@ -6,7 +6,7 @@ use crate::model::{Target, TargetKind};
 use crate::ops;
 use crate::password::{self, PasswordSource};
 use crate::store::{self, KdfParams, Session, StoreState};
-use crate::system::{LinuxSystem, System};
+use crate::system::System;
 use crate::util::{err, fmt_time, fmt_time_opt, hex, human_size, out, sanitize};
 use crate::verify::{
     self, EXIT_ERROR, EXIT_INTERRUPTED, EXIT_MATCH, EXIT_STORE, EXIT_USAGE, Report, TargetReport,
@@ -1045,14 +1045,25 @@ fn cmd_passwd(ctx: &Context, new_file: Option<&Path>) -> Result<i32> {
 
 fn make_system() -> Result<Arc<dyn System>> {
     #[cfg(feature = "test-seams")]
-    if let Some(fake) = crate::system::FakeSystem::from_env()? {
+    {
+        // `cargo test --release` builds this variant into
+        // target/release/bootwarden, where it is easily mistaken for the
+        // real binary. It therefore never touches real devices.
+        let Some(fake) = crate::system::FakeSystem::from_env()? else {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "this binary was built for the test suite (cargo feature test-seams) and does not \
+                 work on real devices. Build the real one with `cargo build --release --locked`",
+            ));
+        };
         err!(
             "bootwarden: TEST SEAMS ACTIVE (BOOTWARDEN_TEST_LSBLK is set): devices are simulated. \
              Results say nothing about this machine."
         );
-        return Ok(Arc::new(fake));
+        Ok(Arc::new(fake))
     }
-    Ok(Arc::new(LinuxSystem))
+    #[cfg(not(feature = "test-seams"))]
+    Ok(Arc::new(crate::system::LinuxSystem))
 }
 
 fn install_signal_flags(cancel: &Arc<AtomicBool>) {
