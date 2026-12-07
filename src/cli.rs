@@ -981,7 +981,9 @@ fn cmd_diff(ctx: &Context, target: &str) -> Result<i32> {
         &ctx.cancel,
     );
     print_baseline_line(t);
-    out!("File digests are SHA-256, the same values `sha256sum` prints.");
+    if t.kind == TargetKind::Files {
+        out!("File digests are SHA-256, the same values `sha256sum` prints.");
+    }
     print_report(&report, Detail::Full);
     print_untrusted(&report.untrusted_reasons());
     Ok(match &report.targets[0].verdict {
@@ -1055,7 +1057,9 @@ fn cmd_accept(ctx: &Context, names: &[String], changed: bool, yes: bool) -> Resu
         );
         return Ok(EXIT_ERROR);
     }
-    out!("File digests are SHA-256, the same values `sha256sum` prints.");
+    if candidates.iter().any(|(t, _)| t.kind == TargetKind::Files) {
+        out!("File digests are SHA-256, the same values `sha256sum` prints.");
+    }
     let mut untrusted = Vec::new();
     let mut to_store = Vec::new();
     for (t, cand) in candidates {

@@ -330,9 +330,14 @@ impl Report {
         let (level, title, text, advice) = match self.overall {
             Overall::Mismatch => {
                 let mut text = format!(
-                    "{} of {} differ from the baseline: {}.",
+                    "{} of {} {} from the baseline: {}.",
                     mismatched.len(),
                     count(n, "target", "targets"),
+                    if mismatched.len() == 1 {
+                        "differs"
+                    } else {
+                        "differ"
+                    },
                     mismatched.join(", ")
                 );
                 if !failed.is_empty() {
@@ -787,6 +792,8 @@ mod tests {
             let paths: Vec<&[u8]> = changes.iter().map(|c| c.path.as_slice()).collect();
             assert_eq!(paths, vec![b"evil.efi".as_slice(), b"initramfs.img"]);
             assert_eq!(verdict(&rep, "disk-head"), &Verdict::Match);
+            let text = rep.headline().text;
+            assert!(text.starts_with("1 of 4 targets differs from"), "{text}");
             r.store
                 .record_verification(&rep.records(), rep.overall, 300 + round);
             assert_eq!(r.store.find("boot").unwrap().baseline, baseline_before);
