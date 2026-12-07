@@ -170,6 +170,13 @@ tried on real hardware*:
    cp /mnt/bw/bootwarden /usr/local/bin/    # or run /mnt/bw/bootwarden directly
    ```
 
+Choose a live system that does **not** mount or activate the internal
+disk's contents on its own (desktop live systems often automount
+filesystems, and many assemble LVM and RAID volumes at boot). A
+read-write mount replays journals and writes to the very disk you are
+about to check; BootWarden then reports that filesystem as mounted and
+refuses or distrusts the result. A minimal console live system is best.
+
 The store location is taken from `--store PATH`, else the environment
 variable `BOOTWARDEN_STORE` (if set and not empty), else
 `/var/lib/bootwarden/bootwarden.store`. If the chosen place is in RAM,

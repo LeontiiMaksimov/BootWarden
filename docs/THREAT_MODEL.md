@@ -222,6 +222,11 @@ below that.
   device read-only first, but it cannot remove this risk. Keep the live
   system's kernel current. Raw mode does not mount anything; it trades
   this risk for the noise described in the README.
+- **Probing every device.** To learn filesystem types and UUIDs,
+  BootWarden runs `blkid -p` on every block device, as root. libblkid
+  then parses the beginning (and for some formats the end) of every
+  device, including attacker-written ones. A bug there has the same
+  consequences as a filesystem driver bug.
 - **Parsing attacker-controlled data.** BootWarden itself parses
   partition tables, LUKS headers and the output of `lsblk` and `blkid`
   for the disk under test. The code is written in safe Rust with bounds
