@@ -51,16 +51,27 @@ pub struct LinuxSystem;
 /// Where efivarfs is mounted.
 pub const EFIVARS_DIR: &str = "/sys/firmware/efi/efivars";
 
-fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>> {
+/// Where external tools are looked up when the environment has no `PATH`.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// A command for an external tool (`lsblk`, `blkid`, `blockdev`) with a
+/// minimal environment: the caller's `PATH` (or a standard one), the C
+/// locale for parseable output, and no standard input.
+pub(crate) fn tool(program: &str) -> Command {
     let path = std::env::var_os("PATH")
         .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
-    let out = Command::new(program)
-        .args(args)
-        .env_clear()
+        .unwrap_or_else(|| DEFAULT_PATH.into());
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
         .env("PATH", path)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let out = tool(program)
+        .args(args)
         .output()
         .map_err(|e| Error::new(ErrorKind::Device, format!("cannot run {program}: {e}")))?;
     if !out.status.success() {
@@ -154,20 +165,13 @@ impl System for LinuxSystem {
 /// unexpected exit status), lsblk's values are kept but marked as
 /// unconfirmed, and file mode refuses that device.
 fn probe_devices(devices: &mut [BlockDevice]) {
-    let path = std::env::var_os("PATH")
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     for dev in devices.iter_mut() {
         if dev.size == 0 {
             continue;
         }
-        let out = Command::new("blkid")
+        let out = tool("blkid")
             .args(["-p", "-o", "export"])
             .arg(&dev.path)
-            .env_clear()
-            .env("PATH", &path)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
             .output();
         dev.apply_probe(&probe_outcome(out));
     }

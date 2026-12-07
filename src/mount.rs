@@ -24,6 +24,7 @@ use std::cell::Cell;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -76,17 +77,25 @@ fn enter_private_namespace() -> bool {
     ok
 }
 
-fn blockdev(args: &[&str], dev: &Path) -> bool {
-    Command::new("blockdev")
-        .args(args)
+/// The command for `blockdev <args> <dev>`.
+///
+/// It runs in a process group of its own, so that a Ctrl-C typed while it
+/// runs is not delivered to it: an interrupted `--setrw` during cleanup
+/// would leave the device read-only until reboot.
+fn blockdev_command(args: &[&str], dev: &Path) -> Command {
+    let mut cmd = crate::system::tool("blockdev");
+    cmd.args(args)
         .arg(dev)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+fn blockdev(args: &[&str], dev: &Path) -> bool {
+    blockdev_command(args, dev)
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 /// Create a fresh private directory. Fails if the name already exists, so a
@@ -403,6 +412,27 @@ mod tests {
                 .iter()
                 .all(|d| d.is_some_and(|s| s.contains("nologreplay")))
         );
+    }
+
+    #[test]
+    fn blockdev_runs_in_its_own_process_group() {
+        let cmd = blockdev_command(&["--setrw"], Path::new("/dev/x"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(cmd.get_program(), "blockdev");
+        assert_eq!(args, ["--setrw", "/dev/x"]);
+        // The same setup around a shell that reports its own process group
+        // (field 5 of /proc/self/stat) and process id.
+        let mut sh = crate::system::tool("sh");
+        sh.args([
+            "-c",
+            "read -r pid _ _ _ pgrp _ < /proc/self/stat; echo $pid $pgrp",
+        ])
+        .process_group(0);
+        let out = sh.output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let ids: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(ids.len(), 2, "{text}");
+        assert_eq!(ids[0], ids[1], "the child leads its own process group");
     }
 
     #[test]
