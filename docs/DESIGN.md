@@ -198,6 +198,12 @@ Resolution rules:
 - For file targets the filesystem type and UUID are part of the baseline,
   so a different filesystem behind the same PARTUUID is a mismatch.
 
+Enrollment applies the same rules: the locator it is about to store is
+resolved against the current device list, and a device it does not lead
+back to (for example a partition whose filesystem UUID also appears on
+another device) is refused, instead of being enrolled as a target that
+could only ever end in an error.
+
 When a disk reports neither WWN nor serial number, enrollment prints a
 note that the target is recognised only by identifiers stored on the disk
 itself.
@@ -298,6 +304,14 @@ For each selected target:
 4. Compare. Equal is `MATCH`; anything else is `MISMATCH` with the
    differences.
 
+A raw target that differs while a files target on the same partition
+matches is still a `MISMATCH`. The report says that the files match
+(`TargetReport::files_match`): what changed is filesystem metadata, free
+space or data only a boot loader reads. The matching files rule out an
+added, removed or replaced file as Linux sees it, but not a crafted
+filesystem (threat model, "Gaps in what is measured", item 1), so the
+verdict and exit code stay those of a mismatch.
+
 Overall result:
 
 | Condition | Result | Exit code |
@@ -326,6 +340,9 @@ them from the user's side:
   mounted filesystem (the live USB, the medium holding the store), empty
   devices, and loop, optical, RAM, zram and eMMC boot devices. Such a disk
   is either disconnected or enrolled.
+  This rule belongs to `verify`, which decides about the whole machine.
+  `diff` and `accept` judge the targets they are given, so a disk with no
+  target on it does not change their result.
 - **A mounted filesystem anywhere on the disk under test makes a match
   untrustworthy.** On the intended setup (booted from the live USB)
   nothing on the internal disk is mounted, so the rule costs nothing.
@@ -507,7 +524,19 @@ Nothing is recommended on a disk that is removable or USB-attached (the
 live USB), or that has any mounted filesystem (the system runs from it,
 or it was mounted by mistake and a baseline taken now could not be
 trusted). Such devices are still listed and can be enrolled by name.
-`enroll --recommended` on such a disk explains why it refuses.
+`enroll --recommended DISK` on such a disk explains why it refuses.
+
+The *strict* set adds a raw target (named after the files target, with
+`-raw` appended) for each recommended boot filesystem
+(`Candidate::strict`; `enroll --recommended --strict DISK`, `s` in the
+interactive interface). It is not part of the default set because it is
+quiet only when the installed system mounts those filesystems read-only;
+on a read-write mounted ext4 `/boot` it would report a mismatch on every
+boot. `devices` marks it with `+`.
+
+Enrolling the recommended set again skips what is already enrolled
+(`ops::enrolled_as`: a target of the same kind on the same device), so
+`--strict` can be added to an existing store without duplicates.
 
 ### 7.2 Interactive interface (`tui/`)
 
@@ -526,7 +555,12 @@ terminal and runs jobs (unlocking, measuring, saving) on a worker thread.
   line per target; below 30x8 only the verdict word.
 - `NO_COLOR` drops all colours (highlights become reverse video). Meaning
   is never carried by colour alone.
-- When the interface closes, the last verdict is printed on the terminal.
+- When the interface closes, the last verdict is printed on the terminal,
+  or `NOT VERIFIED` if nothing was verified or a baseline changed after the
+  last verification (`App::closing_lines`).
+- After a verification the first target that is not `MATCH` is selected,
+  and the compact dashboard lists such targets first, so a problem is on
+  screen even at 80x24.
 - Creating a store requires typing the new password twice, even when a
   password file was given.
 - A terminal that hangs up ends the session. The event reader of the
@@ -593,6 +627,6 @@ variable names.
   file mode soundly would require a second, independent filesystem parser
   per type, run on hostile input — a redesign, not implemented; the threat
   model's "Gaps in what is measured" item 1 records why. Raw targets are
-  the remedy; across clean read-only mount cycles ext4 and vfat stayed
-  byte-identical in the VM, so the remedy is stable when the installed
-  system mounts the filesystem read-only.
+  the remedy (the strict set, section 7.1); across clean read-only mount
+  cycles ext4 and vfat stayed byte-identical in the VM, so the remedy is
+  stable when the installed system mounts the filesystem read-only.
