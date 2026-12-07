@@ -15,7 +15,9 @@
 pub mod codec;
 pub mod diff;
 pub mod error;
+pub mod layout;
 pub mod manifest;
+pub mod raw;
 pub mod util;
 
 #[cfg(test)]
