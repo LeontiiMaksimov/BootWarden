@@ -283,10 +283,22 @@ fn creating_a_store_needs_a_strong_password_typed_twice() {
     r.type_str("correct horse battery");
     r.press(key(KeyCode::Enter));
     r.type_str("correct horse battery");
-    let job = r.app.on_key(key(KeyCode::Enter));
-    assert!(matches!(job, Some(Job::Create(_))));
+    // The cheapest parameters a store may be created with keep this fast.
+    let kdf = crate::store::KdfParams {
+        m_cost_kib: crate::store::KdfParams::MIN_M_COST_KIB,
+        t_cost: crate::store::KdfParams::MIN_T_COST,
+        p_cost: 1,
+    };
+    r.app.kdf = kdf;
+    r.press(key(KeyCode::Enter));
     // The password is never drawn.
     assert!(!r.screen(100, 30).contains("correct horse"));
+    assert!(matches!(r.app.mode, Mode::Dashboard));
+    assert!(r.app.status.contains("NEW store created"));
+    assert_eq!(r.app.session.as_ref().unwrap().kdf(), kdf);
+    drop(r.app.session.take());
+    let reopened = Session::open(&r.store, "correct horse battery").unwrap();
+    assert!(reopened.data.targets.is_empty());
 }
 
 #[test]

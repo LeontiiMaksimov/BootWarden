@@ -27,7 +27,7 @@ const MAX_INPUT: usize = 256;
 /// Work to run off the UI thread.
 pub enum Job {
     Unlock(Zeroizing<String>),
-    Create(Zeroizing<String>),
+    Create(Zeroizing<String>, KdfParams),
     Verify {
         targets: Vec<Target>,
         enrolled: usize,
@@ -127,6 +127,8 @@ pub struct Running {
 /// All state of the interactive interface.
 pub struct App {
     pub store_path: PathBuf,
+    /// Key derivation parameters for a store created here.
+    pub kdf: KdfParams,
     pub mode: Mode,
     pub session: Option<Session>,
     /// Notices shown on the unlock screen (legacy files, volatile storage).
@@ -171,6 +173,7 @@ impl App {
         let clock = Arc::clone(sys);
         Self {
             store_path,
+            kdf: KdfParams::DEFAULT,
             mode: Mode::Unlock {
                 creating,
                 backup_exists,
@@ -381,7 +384,7 @@ impl App {
                             return None;
                         }
                         self.start("Creating store (deriving key)", Vec::new());
-                        Some(Job::Create(pw))
+                        Some(Job::Create(pw, self.kdf))
                     }
                 }
             }
@@ -937,10 +940,10 @@ pub fn run_job(
     };
     match job {
         Job::Unlock(pw) => send(WorkerMsg::Unlocked(Session::open(store_path, &pw))),
-        Job::Create(pw) => send(WorkerMsg::Unlocked(Session::create(
+        Job::Create(pw, kdf) => send(WorkerMsg::Unlocked(Session::create(
             store_path,
             &pw,
-            KdfParams::DEFAULT,
+            kdf,
             sys.now(),
         ))),
         Job::Verify { targets, enrolled } => {
