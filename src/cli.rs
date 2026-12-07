@@ -57,6 +57,11 @@ AFTER A KERNEL OR BOOT LOADER UPDATE YOU MADE:
   bootwarden diff boot         every change of target 'boot', with SHA-256 digests
   bootwarden accept boot       store the new baseline (or: accept --changed)
 
+STRONGER, ONCE THE INSTALLED SYSTEM MOUNTS /boot AND THE ESP READ-ONLY:
+  bootwarden enroll --recommended --strict /dev/nvme0n1
+                               adds raw targets that cover every byte of them
+                               (README: \"Harden the installed system\")
+
 ",
             $tail,
             "Documentation: README.md, docs/THREAT_MODEL.md, docs/DESIGN.md"

@@ -234,6 +234,8 @@ fn help_and_version() {
         "diff",
         "status",
         "devices",
+        "--recommended --strict",
+        "Harden the installed system",
     ] {
         assert!(out.stdout.contains(needle), "--help lacks {needle}");
     }
