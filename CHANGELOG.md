@@ -103,6 +103,9 @@ Fixes from a review that attacked the tool as an evil maid would:
   symbolic link, and a FIFO there no longer hangs the program. Someone
   with brief access to the stick could otherwise make the root process
   create an empty file anywhere, or block forever.
+- The Argon2 working memory and initial hash are wiped after the key is
+  derived. The library freed them without wiping, and the key follows
+  directly from either.
 - Helper programs (`lsblk`, `blkid`, `blockdev`) are looked up only in
   the absolute directories of `PATH`; an entry such as `.` no longer makes
   the root process run a program from the current directory.

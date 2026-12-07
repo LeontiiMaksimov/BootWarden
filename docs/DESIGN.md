@@ -408,7 +408,8 @@ A wrong password and a modified file both end in a failed tag check and
 are reported with the same message.
 
 The key and passwords are kept in buffers that are zeroed when dropped.
-The decrypted payload is zeroed after decoding. This is best effort: the
+So is the Argon2 working memory (from which the key follows directly) and
+its initial hash. The decrypted payload is zeroed after decoding. This is best effort: the
 decoded data structures, the terminal, and memory that was swapped out
 are not covered.
 

@@ -156,10 +156,30 @@ impl StoreKey {
                     format!("invalid Argon2 parameters: {e}"),
                 )
             })?;
+        let blocks = params.block_count();
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut key = Zeroizing::new([0u8; 32]);
-        argon
-            .hash_password_into(password, salt, key.as_mut())
+        // The working memory holds values from which the key follows
+        // directly (its last block, for one lane), so it is allocated here
+        // and wiped when dropped rather than left to the library, which
+        // frees it without wiping.
+        let mut memory: Vec<argon2::Block> = Vec::new();
+        let memory = memory
+            .try_reserve_exact(blocks)
+            .map(|()| {
+                memory.resize(blocks, argon2::Block::new());
+                Zeroizing::new(memory)
+            })
+            .map_err(|_| argon2::Error::OutOfMemory);
+        memory
+            .and_then(|mut memory| {
+                argon.hash_password_into_with_memory(
+                    password,
+                    salt,
+                    key.as_mut(),
+                    memory.as_mut_slice(),
+                )
+            })
             .map_err(|e| {
                 if e == argon2::Error::OutOfMemory {
                     Error::new(
@@ -995,6 +1015,28 @@ mod tests {
         );
         // Legacy files are not stores.
         assert!(parse_file(&[0u8; 64]).is_err());
+    }
+
+    #[test]
+    fn key_derivation_equals_the_library_default() {
+        // The key is derived with working memory that BootWarden allocates
+        // and wipes itself; it must be exactly the key the library derives
+        // on its own, or existing stores would no longer open.
+        for (m, t, p) in [(64, 1, 1), (128, 2, 2), (256, 3, 4)] {
+            let kdf = KdfParams {
+                m_cost_kib: m,
+                t_cost: t,
+                p_cost: p,
+            };
+            let salt = [7u8; 32];
+            let ours = StoreKey::derive(b"correct horse", &kdf, &salt).unwrap();
+            let params = Params::new(m, t, p, Some(32)).unwrap();
+            let mut theirs = [0u8; 32];
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(b"correct horse", &salt, &mut theirs)
+                .unwrap();
+            assert_eq!(*ours.0, theirs, "m={m} t={t} p={p}");
+        }
     }
 
     #[test]
