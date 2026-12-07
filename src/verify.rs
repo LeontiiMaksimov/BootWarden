@@ -459,12 +459,15 @@ impl Report {
                         ),
                     )
                 };
-                (
-                    Level::Bad,
-                    "NOT VERIFIED",
-                    text,
-                    vec![NO_PASSPHRASE.to_owned(), next],
-                )
+                let mut advice = vec![NO_PASSPHRASE.to_owned(), next];
+                if !failed.is_empty() && !self.interrupted {
+                    advice.push(
+                        "Do not remove and re-enroll a target to get rid of an error: a new \
+                         baseline trusts whatever is on the disk now, including tampering."
+                            .to_owned(),
+                    );
+                }
+                (Level::Bad, "NOT VERIFIED", text, advice)
             }
             Overall::Match if self.disk_in_use() => (
                 Level::Warn,
@@ -1001,7 +1004,14 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(rep.headline().title, "NOT VERIFIED");
+        let h = rep.headline();
+        assert_eq!(h.title, "NOT VERIFIED");
+        // The tempting way out of an error is a new baseline; say not to.
+        assert!(
+            h.advice.iter().any(|a| a.contains("Do not remove and re-enroll")),
+            "{:?}",
+            h.advice
+        );
     }
 
     #[test]

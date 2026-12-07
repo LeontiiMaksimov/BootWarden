@@ -445,7 +445,9 @@ pub fn walk_tree(
                 return Err(Error::new(
                     ErrorKind::Measure,
                     format!(
-                        "the path names add up to more than {} bytes; refusing to continue",
+                        "the path names add up to more than {} bytes; refusing to continue. \
+                         Boot partitions hold far less: treat this as tampering until you know \
+                         why, and do not enroll this filesystem again to get past it",
                         opts.max_path_bytes
                     ),
                 ));
@@ -467,7 +469,11 @@ pub fn walk_tree(
             if pending.len() > MAX_ENTRIES {
                 return Err(Error::new(
                     ErrorKind::Measure,
-                    format!("more than {MAX_ENTRIES} entries; refusing to continue"),
+                    format!(
+                        "more than {MAX_ENTRIES} entries; refusing to continue. Boot partitions \
+                         hold a few hundred: treat this as tampering until you know why, and do \
+                         not enroll this filesystem again to get past it"
+                    ),
                 ));
             }
         }

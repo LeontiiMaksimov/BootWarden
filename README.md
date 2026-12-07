@@ -463,7 +463,11 @@ The kernel update explains `boot`. Nothing the user did explains
 `NOT VERIFIED`, `PARTIAL MATCH` and `MATCH, BUT NOT TRUSTWORTHY` are
 handled like a mismatch until the cause is fixed: read the `ERROR` or
 `NOT TRUSTWORTHY` lines, fix the cause, and run `bootwarden verify` again
-without target names.
+without target names. Do not remove and re-enroll a target to make an
+error go away: an error you cannot explain (a duplicate UUID, a disk
+that is suddenly not found, a filesystem with a million entries) is what
+an attacker who cannot get past the check would cause, and a new
+baseline trusts whatever is on the disk now.
 
 ## After a kernel or boot loader update
 
