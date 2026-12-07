@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod device;
 pub mod diff;
 pub mod error;
 pub mod layout;
