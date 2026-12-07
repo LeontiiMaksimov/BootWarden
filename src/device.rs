@@ -723,6 +723,31 @@ impl Locator {
                         ));
                     }
                 }
+                // The filesystem UUID is how boot loaders and initramfs
+                // scripts find a filesystem (`search --fs-uuid`, `root=UUID=`).
+                // A second device carrying the recorded UUID could be loaded
+                // instead of the measured one, so it makes the target
+                // ambiguous even when the PARTUUID is unique.
+                if let Some(u) = &self.fs_uuid {
+                    let others: Vec<String> = devices
+                        .iter()
+                        .filter(|d| d.kname != dev.kname && d.uuid.as_ref() == Some(u))
+                        .map(|d| d.path.display().to_string())
+                        .collect();
+                    if !others.is_empty() {
+                        return Err(Error::new(
+                            ErrorKind::Ambiguous,
+                            format!(
+                                "{} was found, but its filesystem UUID {} is also carried by {}. \
+                                 Software that looks filesystems up by UUID could use the other \
+                                 copy. Refusing to pick one",
+                                dev.path.display(),
+                                crate::util::sanitize(u),
+                                others.join(", ")
+                            ),
+                        ));
+                    }
+                }
                 Ok(dev)
             }
             n => Err(Error::new(
@@ -1119,6 +1144,38 @@ PART_ENTRY_TYPE=0FC63DAF-8483-4772-8E79-3D69D8477DE4\nPART_ENTRY_NUMBER=2\nnot a
             loc.resolve(&with_clone).unwrap_err().kind(),
             ErrorKind::Ambiguous
         );
+    }
+
+    #[test]
+    fn duplicate_filesystem_uuid_is_ambiguous_even_with_a_unique_partuuid() {
+        let d = devs();
+        // ESP (vfat) and /boot (ext4) located by PARTUUID; both locators also
+        // record the filesystem UUID.
+        for idx in [1, 2] {
+            let loc = Locator::for_device(&d, &d[idx]).unwrap();
+            assert!(loc.partuuid.is_some() && loc.fs_uuid.is_some());
+            // Another partition on the same disk gets a filesystem with the
+            // same UUID (for example a reformatted swap partition). A boot
+            // loader searching by UUID may pick it instead of the measured
+            // one, which itself is untouched.
+            let mut dup = d.clone();
+            dup[3].uuid = d[idx].uuid.clone();
+            let e = loc.resolve(&dup).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Ambiguous);
+            assert!(e.to_string().contains("also carried by /dev/sda3"));
+            // Same on a different disk (an attacker's USB stick).
+            let mut dup = d.clone();
+            dup[6].uuid = d[idx].uuid.clone();
+            assert_eq!(loc.resolve(&dup).unwrap_err().kind(), ErrorKind::Ambiguous);
+        }
+        // Whole-device targets that recorded a filesystem UUID too.
+        let mut d = devs();
+        d[0].fstype = Some("ext4".into());
+        d[0].uuid = Some("whole-fs".into());
+        let loc = Locator::for_device(&d, &d[0]).unwrap();
+        assert_eq!(loc.resolve(&d).unwrap().kname, "sda");
+        d[6].uuid = Some("whole-fs".into());
+        assert_eq!(loc.resolve(&d).unwrap_err().kind(), ErrorKind::Ambiguous);
     }
 
     #[test]

@@ -56,7 +56,8 @@ old store was not authenticated, so its contents cannot be trusted.
   ranges.
 - Optional UEFI variables target.
 - Stable device identification by PARTUUID, filesystem UUID and the
-  disk's WWN or serial number; ambiguous or relocated devices are errors.
+  disk's WWN or serial number; ambiguous or relocated devices are errors,
+  and so is a filesystem UUID that a second device also carries.
 - History: when each baseline was accepted, last verification and
   result, a verification counter shown at every unlock, an event log.
 - Command line interface: `init`, `devices`, `enroll`, `remove`,

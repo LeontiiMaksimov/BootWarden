@@ -185,6 +185,11 @@ Resolution rules:
   from standing in for the original.
 - A whole disk is searched by WWN/serial; only if it had neither, by
   partition table UUID.
+- If a filesystem (or LUKS) UUID was recorded, no other device may carry
+  it, even when the PARTUUID is unique. Boot loaders and initramfs scripts
+  find filesystems by UUID (`search --fs-uuid`, `root=UUID=`), so a second
+  copy could be loaded instead of the measured one. It is "ambiguous", an
+  error.
 - For file targets the filesystem type and UUID are part of the baseline,
   so a different filesystem behind the same PARTUUID is a mismatch.
 
