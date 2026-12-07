@@ -88,6 +88,11 @@ Fixes from a review that attacked the tool as an evil maid would:
   checked unless `efivars` is enrolled; logical MBR partitions are not
   covered. Raw targets on a `/boot` and ESP that the installed system
   mounts read-only close the first gap.
+- `NOT VERIFIED` now also says not to remove and re-enroll a target to
+  get rid of an error, and the errors for a filesystem with an absurd
+  number of entries say to treat it as tampering. An attacker who cannot
+  get past the check can still make it fail, and a fresh baseline would
+  accept the tampering.
 - Helper programs (`lsblk`, `blkid`, `blockdev`) are looked up only in
   the absolute directories of `PATH`; an entry such as `.` no longer makes
   the root process run a program from the current directory.
