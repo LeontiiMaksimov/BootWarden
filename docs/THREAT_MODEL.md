@@ -341,4 +341,4 @@ derivation, raw-mode stability, and the real-GRUB filesystem differential
 VM's serial console (`TERM=linux`, 80x24, 80x25 and smaller), including the
 strict configuration. It was **not** verified against a real attacker,
 real (non-OVMF) firmware, real physical hardware or a real Qubes OS
-installation. See the limitations in the README.
+installation. See "What has been tested" in the README.
