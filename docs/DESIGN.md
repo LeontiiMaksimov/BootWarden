@@ -570,10 +570,12 @@ variable names.
 
 ## 10. Known weak points
 
-- Only ext4 and btrfs mounting were exercised against a real kernel (a
-  loop device in a container), and LUKS1 and LUKS2 headers written by
-  cryptsetup 2.7 with default settings. Other filesystem types, real
-  disks and real efivarfs were not.
+- ext4, btrfs and xfs mounting were exercised against a real kernel on
+  container loop devices; vfat mounting and real efivarfs in a QEMU VM
+  (kernel 6.8, OVMF firmware) with an emulated NVMe/SATA/virtio disk; LUKS1
+  and LUKS2 headers written by cryptsetup 2.7, and a LUKS2 header on the VM
+  disk. exfat and ext2/3 mounting, and real physical disks and firmware,
+  were not.
 - Identification relies on identifiers the disk reports about itself.
   A disk whose firmware lies is outside what software can check.
 - `blockdev --setro` is a separate step from `mount`; a kernel that
@@ -585,5 +587,12 @@ variable names.
   and firmware parse the same filesystem with their own code; where they
   disagree, a `MATCH` says nothing about what they load. This was
   reproduced for ext4 directories (an index-unreferenced directory block
-  that GRUB-style linear lookups read and Linux does not). Raw targets are
-  the remedy; the threat model explains when they are practical.
+  that GRUB-style linear lookups read and Linux does not) and confirmed
+  against GRUB's own driver via `grub-fstest`
+  ([tests/vm/differential](../tests/vm/differential)). Detecting it inside
+  file mode soundly would require a second, independent filesystem parser
+  per type, run on hostile input — a redesign, not implemented; the threat
+  model's "Gaps in what is measured" item 1 records why. Raw targets are
+  the remedy; across clean read-only mount cycles ext4 and vfat stayed
+  byte-identical in the VM, so the remedy is stable when the installed
+  system mounts the filesystem read-only.

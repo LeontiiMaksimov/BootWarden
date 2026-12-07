@@ -71,20 +71,32 @@ adversarial review of version 0.2; the first one was reproduced.
    decides which bytes a file name refers to is not measured. A crafted
    filesystem can show the two readers different files.
 
-   Reproduced on ext4 with the release binary: GRUB finds a file by
-   scanning a directory's blocks in order, Linux by following the
-   directory's hash index. The attacker moved one directory block, pointed
-   the index at the moved copy, and put a block in the old place that the
-   index no longer references, holding a second `grub.cfg` that names a
-   hidden inode. Linux, and so BootWarden, sees the original files:
-   `RESULT: MATCH`. A reader that scans the directory in order (`debugfs`
-   in the test, GRUB by its design) reads the attacker's `grub.cfg`.
+   Reproduced on ext4, and confirmed against GRUB's own ext2/4 driver:
+   GRUB finds a file by scanning a directory's blocks in order, Linux by
+   following the directory's hash (htree) index. The attacker moved one
+   directory block, pointed the index at the moved copy, and put a block in
+   the old place that the index no longer references, holding a second
+   `grub.cfg` that names a hidden inode. On the crafted filesystem the Linux
+   kernel (read-only mount, as BootWarden file mode) and `debugfs` disagree:
+   the kernel follows the index and reads the clean `grub.cfg`, while
+   `grub-fstest` — the same filesystem code GRUB boots with — reads the
+   attacker's `grub.cfg`. So BootWarden reports `MATCH` on a `/boot` from
+   which GRUB would load a different configuration. The experiment is in
+   [tests/vm/differential](../tests/vm/differential). `e2fsck -fn` detects
+   this particular filesystem ("directory block not referenced", "bad max
+   hash"), but a read-only fsck is not a sound general defence (see below).
 
-   Tricks of the same kind are likely possible elsewhere and were not
-   tried: the second FAT copy, reserved sectors and boot sector of the
-   ESP, if a firmware's FAT driver uses them; filesystem journals that a
-   boot loader honours but the measurement does not replay. Two such
-   gaps are closed: a btrfs default subvolume pointing at a clean snapshot
+   The same kind of reader disagreement may exist on other filesystems. On
+   vfat it was looked for and not found in the drivers available here: a
+   name lookup returns the first matching directory entry in both the Linux
+   vfat driver and `grub-fstest`, and both read the active FAT, so neither a
+   duplicate directory entry nor a divergent second FAT copy split the two
+   readers the way the ext4 htree does. That is not a guarantee. Still
+   unexplored: the second FAT copy, the reserved sectors and boot sector of
+   the ESP (if a firmware's FAT driver uses them), exFAT, and filesystem
+   journals that a boot loader replays but the measurement does not. Two
+   such gaps are closed: a btrfs default subvolume pointing at a clean
+   snapshot
    (btrfs is measured from its top level), and a partition table planted
    in the unused boot sector of a measured filesystem, which GRUB can
    follow to a copy of `/boot` that Linux never shows (file mode now
@@ -98,8 +110,35 @@ adversarial review of version 0.2; the first one was reproduced.
    `mount -o remount,rw` only for updates), enroll them in raw mode in
    addition to file mode (`bootwarden enroll DEVICE --kind raw --name
    boot-raw`): file mode explains a change, raw mode makes sure there is
-   no other. Check over a few boots that the raw targets stay `MATCH`
-   before you rely on them.
+   no other. Measured in a QEMU VM across clean mount/unmount cycles with no
+   file changes: both an ext4 `/boot` and a vfat ESP stayed byte-identical
+   when mounted **read-only**, so the raw remedy works and is quiet. When
+   mounted **read-write** with no file changes, the ext4 `/boot` changed on
+   every mount (mount count and time, journal) while the vfat ESP did not;
+   so a read-write-mounted ext4 needs a new raw baseline every boot, and the
+   remedy is only practical with `ro` in `/etc/fstab`. Check over a few
+   boots that the raw targets stay `MATCH` before you rely on them.
+
+   **Why BootWarden does not detect the crafted filesystem itself.** A sound
+   check that file mode and a boot loader see the same files would have to
+   compare the kernel's view against an independent reader. BootWarden's
+   file view comes from the kernel (it mounts and walks the tree); to catch
+   a reader disagreement it would need a *second*, independent reader of the
+   same on-disk structures — in effect its own filesystem parser for ext4,
+   vfat, xfs and btrfs, run on hostile input. That is a redesign with a
+   large new attack surface (the very surface raw mode avoids), not a small
+   self-contained check, so it is not implemented. Two narrower ideas were
+   considered and rejected: refusing a filesystem unless a read-only `fsck`
+   passes catches the reproduced ext4 case but is not sound (a filesystem
+   can be fsck-clean yet still read differently to two drivers, for example
+   through journals a boot loader replays or FAT structures a firmware reads
+   differently), needs a checker for each filesystem type, is often absent
+   on a minimal live system, and parses hostile input with the same risk as
+   mounting; and cross-checking the kernel's directory listing against a
+   linear scan requires the independent parser above. Raw mode remains the
+   sound remedy. The one crafted-filesystem class BootWarden *does* detect
+   cheaply and soundly is a partition table hidden in a measured
+   filesystem's boot sector, which it refuses (see section 4 of the design).
 
 2. **UEFI boot entries, unless you enroll `efivars`.** The firmware decides
    what to boot from variables stored on the mainboard (`BootOrder`,
@@ -291,7 +330,12 @@ combining with it:
 
 ## Not tested
 
-The behaviour described here was verified by automated tests and by manual
-runs against a loop device in a container. It was not verified against a
-real attacker, real firmware, or real hardware. See the limitations in the
-README.
+The behaviour described here was verified by automated tests, by manual
+runs against loop devices in a container, and by booting the tool in a QEMU
+virtual machine with UEFI firmware (OVMF): the whole first-boot flow, a
+reboot, tampering with ESP files, MBR boot code, the partition table, the
+LUKS header and UEFI boot entries, the extra-disk rules, low-memory key
+derivation, raw-mode stability, and the real-GRUB filesystem differential
+([tests/vm](../tests/vm)). It was **not** verified against a real attacker,
+real (non-OVMF) firmware, or real physical hardware, nor was the TUI driven
+on a VM console in these runs. See the limitations in the README.

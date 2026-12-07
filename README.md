@@ -46,12 +46,16 @@ option, for example Qubes OS with a USB qube.
 Read this before you rely on a `MATCH`.
 
 - **Not tested on real hardware.** Version 0.2 is a rewrite. It is covered
-  by automated tests and was exercised by hand in a container against a
-  GPT-partitioned loop device (ext4 `/boot`, a synthetic LUKS1 header).
-  Real disks, real UEFI firmware and real Qubes OS installations have not
-  been tried. Every sample output in this file comes from that loop
-  device, so device names such as `/dev/loop0` will be `/dev/nvme0n1` or
-  `/dev/sda` on a real machine.
+  by automated tests, was exercised by hand in a container against a
+  GPT-partitioned loop device (ext4 `/boot`, a synthetic LUKS1 header), and
+  was booted in a QEMU virtual machine with UEFI firmware (OVMF) against an
+  emulated NVMe/SATA/virtio disk with a FAT EFI system partition, an ext4
+  `/boot`, a cryptsetup LUKS2 header and real UEFI variables, driven through
+  the whole first-boot flow and a set of tampering scenarios
+  ([tests/vm](tests/vm)). Real physical disks, real (non-OVMF) firmware and
+  real Qubes OS installations have not been tried. Most sample output in
+  this file comes from a loop device, so device names such as `/dev/loop0`
+  will be `/dev/nvme0n1` or `/dev/sda` on a real machine.
 - **It only detects.** It does not prevent tampering and it repairs
   nothing.
 - **File mode trusts that the boot loader reads a filesystem the way Linux
@@ -73,19 +77,30 @@ Read this before you rely on a `MATCH`.
 - **It cannot judge the state you enroll.** It tells you that something
   changed after you recorded the baseline, not that the baseline was
   clean. Enroll right after installing the operating system.
-- **Filesystems.** Only ext4 and btrfs have been mounted for real. The
-  mount options for vfat, exfat, ext2/3 and xfs are implemented from the
-  kernel documentation and are untested. A mount that fails is an error; there is
-  no fallback to weaker options.
+- **Filesystems.** ext4, btrfs, vfat and xfs have been mounted read-only
+  for real: ext4 and btrfs on container loop devices, the vfat EFI system
+  partition in the QEMU VM (kernel 6.8), xfs on a container loop device.
+  The mount options for exfat and ext2/3 are implemented from the kernel
+  documentation and are untested (the test container has no exfat driver).
+  A mount that fails is an error; there is no fallback to weaker options.
 - **LUKS.** The header parsers were tested against synthetic headers built
-  by the test suite, and against default LUKS1 and LUKS2 headers written by
-  cryptsetup 2.7 on loop devices (the measured region ended exactly at the
-  data offset, and adding a keyslot was reported as a mismatch).
-- **UEFI variables** were tested against a directory of fake variables
-  only.
-- **FAT file names** depend on the kernel's code page settings. Enroll and
-  verify with the same live system; another one may show the same files
-  under other names, which appears as a mismatch.
+  by the test suite, against default LUKS1 and LUKS2 headers written by
+  cryptsetup 2.7 on loop devices, and against a LUKS2 header on the QEMU
+  VM's NVMe disk (the measured region ended exactly at the data offset, and
+  adding a keyslot with `cryptsetup luksAddKey` was reported as a mismatch).
+- **UEFI variables** were tested against a directory of fake variables and
+  against real efivarfs in the QEMU VM (OVMF firmware). In that firmware the
+  tracked variables did not change across plain reboots; only the untracked
+  monotonic counter (`MTC`) did. Noise appeared when hardware changed (the
+  firmware adds a `Boot####` entry for a newly attached disk) and would
+  appear on firmware updates. Other firmware may be noisier.
+- **FAT file names** depend on the kernel's code page and `iocharset`
+  settings. In the VM (kernel default code page 437, `iocharset=iso8859-1`,
+  the usual build-time defaults) the ESP's short, long and non-ASCII names
+  enumerated stably and the manifest was reproducible across reboots.
+  A live system built with different defaults may show the same files under
+  other names, which appears as a mismatch: enroll and verify with the same
+  live system.
 - **Not supported:** boot material on software RAID or LVM; the boot
   records of extended and logical MBR partitions (added or moved logical
   partitions are not noticed); `disk-head` on a disk without a partition
@@ -317,9 +332,19 @@ probably the live USB itself.
 File mode or raw mode for a filesystem? File mode stays quiet when nothing
 meaningful changed and explains what did. Raw mode covers every byte,
 including free space, filesystem metadata and the partition's boot sector,
-but it reports a mismatch after almost any read-write mount and can only
-say *where* bytes changed. With raw mode for `/boot` or the ESP mounted read-write by the installed
-system, expect to accept a new baseline after every boot.
+but it can only say *where* bytes changed, and whether it is stable depends
+on how the installed system mounts the filesystem. Measured in the QEMU VM
+across clean mount/unmount cycles with no file changes:
+
+- **Mounted read-only** (`ro` in `/etc/fstab`): both the ext4 `/boot` and
+  the vfat ESP stayed byte-identical. Raw mode is stable; use it.
+- **Mounted read-write, no file changes:** the ext4 `/boot` changed on
+  every mount (mount count and time, journal); the vfat ESP did **not**
+  change (this kernel's vfat driver wrote nothing on a clean read-only
+  read through a read-write mount). So on a read-write-mounted ext4 `/boot`,
+  expect to accept a new raw baseline after every boot; a read-write-mounted
+  vfat ESP may stay stable, but do not rely on it — any file write changes
+  it, and another kernel's vfat driver may set the dirty bit.
 
 File mode does **not** cover permissions, owners, timestamps and extended
 attributes; free space and deleted data; the filesystem's own boot sector
