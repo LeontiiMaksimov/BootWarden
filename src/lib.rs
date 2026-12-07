@@ -18,7 +18,9 @@ pub mod diff;
 pub mod error;
 pub mod layout;
 pub mod manifest;
+pub mod model;
 pub mod raw;
+pub mod store;
 pub mod util;
 
 #[cfg(test)]
