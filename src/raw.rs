@@ -4,7 +4,7 @@
 //! mounted) and hashed twice: once as a whole, so the value can be
 //! cross-checked with `dd | sha256sum`, and once per segment, so a mismatch
 //! can be narrowed down to "MBR boot code" or "bytes 0x4400-0x45ff of the
-//! gap".
+//! gap". The two hashes are computed on two threads.
 
 use crate::codec::{Reader, Writer};
 use crate::error::{Error, ErrorKind, Result};
@@ -13,6 +13,7 @@ use crate::manifest::Digest;
 use sha2::{Digest as _, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 /// Digest of one segment of a raw region.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,10 +113,20 @@ pub fn device_size<R: Seek>(dev: &mut R) -> Result<u64> {
         .map_err(|e| Error::io("cannot determine device size", e))
 }
 
+/// Bytes read from the device at a time.
+const CHUNK: usize = 1024 * 1024;
+/// Buffers passed between the reading and the whole-region hashing thread.
+const BUFFERS: usize = 3;
+
 /// Read and hash the region described by `plan`.
 ///
 /// Fails if the region does not lie inside the device or if fewer bytes than
 /// planned can be read. `progress` receives (bytes done, total bytes).
+///
+/// Every byte goes through SHA-256 twice, once for its segment and once for
+/// the whole region. The calling thread reads and computes the segment
+/// digests; the whole-region digest is computed on a second thread from the
+/// buffers already read, so the two run at the same time.
 pub fn measure_raw<R: Read + Seek>(
     dev: &mut R,
     plan: &RawPlan,
@@ -138,8 +149,60 @@ pub fn measure_raw<R: Read + Seek>(
     dev.seek(SeekFrom::Start(plan.offset))
         .map_err(|e| Error::io(format!("seek to byte {}", plan.offset), e))?;
 
-    let mut whole = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
+    // Each buffer is either being filled here, waiting in `full`, being
+    // hashed by the other thread, or waiting in `free`; so neither side
+    // can wait for the other forever.
+    let (full_tx, full_rx) = mpsc::channel::<(Vec<u8>, usize)>();
+    let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+    let buf_len = usize::try_from(plan.length).map_or(CHUNK, |l| l.min(CHUNK));
+    for _ in 0..BUFFERS {
+        free_tx
+            .send(vec![0u8; buf_len])
+            .map_err(|_| Error::new(ErrorKind::Measure, "internal error: buffer pool"))?;
+    }
+    let (segments, whole) = std::thread::scope(|scope| {
+        let whole = scope.spawn(move || {
+            let mut h = Sha256::new();
+            for (buf, n) in full_rx {
+                h.update(&buf[..n]);
+                // The reader stops taking buffers once it is done.
+                let _ = free_tx.send(buf);
+            }
+            Digest::from(h.finalize())
+        });
+        let segments = hash_segments(dev, plan, &free_rx, &full_tx, progress, cancel);
+        drop(full_tx);
+        let whole = whole
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (segments, whole)
+    });
+    Ok(RawMeasurement {
+        device_size: size,
+        offset: plan.offset,
+        length: plan.length,
+        sha256: whole,
+        segments: segments?,
+    })
+}
+
+/// Read the region segment by segment and hash each segment. Every buffer
+/// read is passed on through `full` for the whole-region digest.
+fn hash_segments<R: Read>(
+    dev: &mut R,
+    plan: &RawPlan,
+    free: &mpsc::Receiver<Vec<u8>>,
+    full: &mpsc::Sender<(Vec<u8>, usize)>,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<Vec<SegmentDigest>> {
+    let hasher_gone = || {
+        Error::new(
+            ErrorKind::Measure,
+            "internal error: the hashing thread ended early",
+        )
+    };
+    let end = plan.offset + plan.length;
     let mut done = 0u64;
     progress(0, plan.length);
     let mut segments = Vec::with_capacity(plan.segments.len());
@@ -150,29 +213,33 @@ pub fn measure_raw<R: Read + Seek>(
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(ErrorKind::Interrupted, "interrupted"));
             }
+            let mut buf = free.recv().map_err(|_| hasher_gone())?;
             let want = left.min(buf.len() as u64) as usize;
-            let n = match dev.read(&mut buf[..want]) {
-                Ok(0) => {
-                    return Err(Error::new(
-                        ErrorKind::Measure,
-                        format!(
-                            "short read: device ended at byte {} but the region extends to byte {}",
-                            plan.offset + done,
-                            end
-                        ),
-                    ));
-                }
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(Error::new(
-                        ErrorKind::Measure,
-                        format!("read error at byte {}: {e}", plan.offset + done),
-                    ));
+            let n = loop {
+                match dev.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        return Err(Error::new(
+                            ErrorKind::Measure,
+                            format!(
+                                "short read: device ended at byte {} but the region extends to \
+                                 byte {}",
+                                plan.offset + done,
+                                end
+                            ),
+                        ));
+                    }
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(Error::new(
+                            ErrorKind::Measure,
+                            format!("read error at byte {}: {e}", plan.offset + done),
+                        ));
+                    }
                 }
             };
             h.update(&buf[..n]);
-            whole.update(&buf[..n]);
+            full.send((buf, n)).map_err(|_| hasher_gone())?;
             left -= n as u64;
             done += n as u64;
             progress(done, plan.length);
@@ -184,13 +251,7 @@ pub fn measure_raw<R: Read + Seek>(
             sha256: h.finalize().into(),
         });
     }
-    Ok(RawMeasurement {
-        device_size: size,
-        offset: plan.offset,
-        length: plan.length,
-        sha256: whole.finalize().into(),
-        segments,
-    })
+    Ok(segments)
 }
 
 /// A segment whose content differs.
@@ -327,6 +388,32 @@ mod tests {
         for s in &m.segments {
             let (a, b) = (s.offset as usize, (s.offset + s.len) as usize);
             assert_eq!(s.sha256, sha256(&data[a..b]));
+        }
+    }
+
+    #[test]
+    fn digests_are_right_across_many_buffers() {
+        // More data than the buffers passed between the two hashing threads
+        // hold at once, with segments that straddle buffer boundaries.
+        let len = BUFFERS * CHUNK * 2 + 4097;
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 % 253) as u8).collect();
+        let cut = [0, 1000, CHUNK + 1, 3 * CHUNK - 5, len - 3, len];
+        let plan = RawPlan {
+            offset: 0,
+            length: len as u64,
+            segments: cut
+                .windows(2)
+                .map(|w| Segment {
+                    label: SegLabel::Data,
+                    offset: w[0] as u64,
+                    len: (w[1] - w[0]) as u64,
+                })
+                .collect(),
+        };
+        let m = measure_raw(&mut Cursor::new(&data), &plan, &np, &AtomicBool::new(false)).unwrap();
+        assert_eq!(m.sha256, sha256(&data));
+        for (s, w) in m.segments.iter().zip(cut.windows(2)) {
+            assert_eq!(s.sha256, sha256(&data[w[0]..w[1]]));
         }
     }
 
