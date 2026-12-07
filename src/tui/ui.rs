@@ -34,7 +34,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if area.width < 30 || area.height < 8 {
         // Too small for any layout: show the one thing that matters.
         let text = match &app.headline {
-            Some(h) => h.title.clone(),
+            Some(h) => h.title.to_owned(),
             None => "BootWarden: enlarge the terminal".to_owned(),
         };
         f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), area);
@@ -194,7 +194,7 @@ fn banner(app: &App) -> (Level, String, String) {
         );
     }
     match &app.headline {
-        Some(h) => (h.level, h.title.clone(), h.text.clone()),
+        Some(h) => (h.level, h.title.to_owned(), h.text.clone()),
         None => (
             Level::Warn,
             "NOT VERIFIED YET".to_owned(),

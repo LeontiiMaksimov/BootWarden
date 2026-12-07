@@ -243,9 +243,9 @@ impl App {
     /// otherwise.
     pub fn exit_code(&self) -> i32 {
         use crate::verify::{EXIT_ERROR, EXIT_MATCH, EXIT_MISMATCH};
-        match &self.headline {
-            Some(h) if h.level == Level::Good && !self.record_failed => EXIT_MATCH,
-            Some(h) if h.level == Level::Bad && h.title == "MISMATCH" => EXIT_MISMATCH,
+        match self.headline.as_ref().map(|h| h.exit_code) {
+            Some(EXIT_MATCH) if !self.record_failed => EXIT_MATCH,
+            Some(EXIT_MISMATCH) => EXIT_MISMATCH,
             _ => EXIT_ERROR,
         }
     }

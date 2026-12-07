@@ -372,6 +372,7 @@ fn enroll_verify_tamper_accept_flow() {
         let h = r.app.headline.as_ref().unwrap();
         assert_eq!(h.title, "MISMATCH");
         assert_eq!(h.level, Level::Bad);
+        assert_eq!(r.app.exit_code(), crate::verify::EXIT_MISMATCH);
         assert!(
             r.screen(140, 30)
                 .contains("Do NOT enter your disk passphrase")

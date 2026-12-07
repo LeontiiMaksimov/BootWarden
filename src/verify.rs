@@ -259,11 +259,11 @@ impl Report {
         let count = |f: fn(&Verdict) -> bool| self.targets.iter().filter(|t| f(&t.verdict)).count();
         let mismatches = count(|v| matches!(v, Verdict::Mismatch(_)));
         let errors = count(|v| matches!(v, Verdict::Error { .. }));
-        match self.overall {
-            Overall::Mismatch => Headline {
-                level: Level::Bad,
-                title: "MISMATCH".to_owned(),
-                text: format!(
+        let (level, title, text) = match self.overall {
+            Overall::Mismatch => (
+                Level::Bad,
+                "MISMATCH",
+                format!(
                     "{mismatches} of {n} target(s) differ from the baseline{}. Do NOT enter your \
                      disk passphrase on this machine until every change is explained.",
                     if errors > 0 {
@@ -272,25 +272,25 @@ impl Report {
                         String::new()
                     }
                 ),
-            },
+            ),
             Overall::Incomplete
                 if n > 0 && errors == 0 && !self.interrupted && n < self.enrolled =>
             {
-                Headline {
-                    level: Level::Warn,
-                    title: "PARTIAL MATCH".to_owned(),
-                    text: format!(
+                (
+                    Level::Warn,
+                    "PARTIAL MATCH",
+                    format!(
                         "The {n} selected target(s) equal their baselines, but {} enrolled \
                          target(s) were NOT checked. This is not a verification of the machine; \
                          run verify without target names.",
                         self.enrolled - n
                     ),
-                }
+                )
             }
-            Overall::Incomplete => Headline {
-                level: Level::Bad,
-                title: "NOT VERIFIED".to_owned(),
-                text: if n == 0 {
+            Overall::Incomplete => (
+                Level::Bad,
+                "NOT VERIFIED",
+                if n == 0 {
                     "No targets were verified. Nothing is known about this machine.".to_owned()
                 } else if self.interrupted {
                     "Verification was interrupted. Nothing is known about the unmeasured targets."
@@ -301,20 +301,26 @@ impl Report {
                          as a failed verification."
                     )
                 },
-            },
-            Overall::Match if self.untrusted() => Headline {
-                level: Level::Warn,
-                title: "MATCH, BUT NOT TRUSTWORTHY".to_owned(),
-                text: "All measurements equal their baselines, but they were taken from a system \
-                       that is using the disk under test. A compromised system can fake this \
-                       result. Verify from the live USB."
+            ),
+            Overall::Match if self.untrusted() => (
+                Level::Warn,
+                "MATCH, BUT NOT TRUSTWORTHY",
+                "All measurements equal their baselines, but they were taken from a system \
+                 that is using the disk under test. A compromised system can fake this \
+                 result. Verify from the live USB."
                     .to_owned(),
-            },
-            Overall::Match => Headline {
-                level: Level::Good,
-                title: "MATCH".to_owned(),
-                text: format!("All {n} target(s) equal their baselines."),
-            },
+            ),
+            Overall::Match => (
+                Level::Good,
+                "MATCH",
+                format!("All {n} target(s) equal their baselines."),
+            ),
+        };
+        Headline {
+            level,
+            title,
+            text,
+            exit_code: self.exit_code(false),
         }
     }
 }
@@ -331,8 +337,10 @@ pub enum Level {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Headline {
     pub level: Level,
-    pub title: String,
+    pub title: &'static str,
     pub text: String,
+    /// The run's exit code without `--allow-untrusted-env`.
+    pub exit_code: i32,
 }
 
 /// Progress notifications from [`verify_targets`].
