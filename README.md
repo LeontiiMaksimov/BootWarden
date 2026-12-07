@@ -24,6 +24,7 @@ option, for example Qubes OS with a USB qube.
 - [What it does not protect against](#what-it-does-not-protect-against)
 - [Install](#install)
 - [First-time setup](#first-time-setup)
+- [Prove it on your own machine](#prove-it-on-your-own-machine)
 - [Before every boot](#before-every-boot)
 - [What the results mean](#what-the-results-mean)
 - [What to do on a mismatch](#what-to-do-on-a-mismatch)
@@ -267,6 +268,39 @@ later in `diff`, `accept` and `remove`. On a UEFI machine the EFI system
 partition is enrolled as well (as `esp`, in file mode). Running the same
 command again later enrolls only what is new and leaves existing targets
 as they are.
+
+## Prove it on your own machine
+
+BootWarden has not been run on real hardware (see
+[what has been tested](#what-has-been-tested)). Before you rely on it, spend
+half an hour making it fail on purpose on the machine it will protect. Each
+step names the result you must see. If you see anything else, stop and find
+out why before trusting a `MATCH`.
+
+1. After [first-time setup](#first-time-setup), boot the installed system
+   normally, shut down, boot the stick and run `bootwarden verify`.
+   Expected: `RESULT: MATCH`. A mismatch here means something writes to the
+   boot material on every boot; `bootwarden diff NAME` shows what.
+2. In the installed system run `touch /boot/bw-test` and shut down. On the
+   stick, `bootwarden verify`. Expected: `RESULT: MISMATCH`, exit code 1,
+   listing `bw-test` as added under the `/boot` target. Delete the file in the
+   installed system and verify again. Expected: `RESULT: MATCH`.
+3. Plug in a second USB stick and run `bootwarden verify`.
+   Expected: `RESULT: MATCH, BUT NOT TRUSTWORTHY`, exit code 3, naming the
+   extra disk. Remove it and verify again.
+4. Type a wrong store password. Expected: `cannot unlock the store: wrong
+   password, or the store file has been modified or corrupted`, exit code 4.
+5. Look at the `identified by:` lines that `enroll` printed. On a real
+   NVMe or SATA disk they should show a WWN or serial number. If you see the note `the disk reports no WWN or serial
+   number`, a cloned disk could not be told apart from yours.
+6. Do one real kernel update with the routine in
+   [After a kernel or boot loader update](#after-a-kernel-or-boot-loader-update)
+   and check that the `sha256sum` values you wrote down equal the digests
+   `bootwarden diff` shows.
+
+If you use the strict configuration, repeat step 1 over three boots after
+[hardening the installed system](#harden-the-installed-system): the raw
+targets must stay `MATCH` while `/boot` and the ESP are mounted read-only.
 
 ## Before every boot
 
