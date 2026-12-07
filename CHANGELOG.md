@@ -69,6 +69,11 @@ Fixes from a review that attacked the tool as an evil maid would:
   accepted, a second device carrying the new UUID, which `search
   --fs-uuid` could pick, went unnoticed. The UUID the device carries now
   is checked as well.
+- **More invisible characters are escaped** in names and labels from the
+  disk: line and paragraph separators (U+2028, U+2029), the Arabic letter
+  mark, soft hyphen, Hangul fillers, variation selectors and tag
+  characters, besides the controls and bidirectional marks escaped
+  before.
 
 ### Added
 

@@ -60,14 +60,29 @@ fn push_escaped_str(out: &mut String, s: &str) {
     }
 }
 
-/// Unicode characters that can reorder or hide text on a terminal.
+/// Unicode characters that can reorder, hide or break text on a terminal:
+/// bidirectional controls, zero-width and invisible characters, line and
+/// paragraph separators, characters that render as blank space, and the
+/// invisible tag and variation selector blocks.
 fn is_format_char(c: char) -> bool {
     matches!(c,
-        '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2069}'
+        '\u{00ad}'
+        | '\u{034f}'
+        | '\u{061c}'
+        | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}'
         | '\u{feff}'
-        | '\u{fff9}'..='\u{fffb}')
+        | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Make an untrusted string (device model, label ...) safe to print.
@@ -248,6 +263,29 @@ mod tests {
         assert_eq!(escape_bytes(b"\xe2\x82"), "\\xe2\\x82");
         // Right-to-left override must not survive.
         assert_eq!(escape_bytes("a\u{202e}b".as_bytes()), "a\\xe2\\x80\\xaeb");
+        // Line and paragraph separators (a name could otherwise appear to
+        // start a new line, such as a fake "RESULT: MATCH"), the Arabic
+        // letter mark, soft hyphen, Hangul fillers and tag characters.
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{061c}',
+            '\u{00ad}',
+            '\u{3164}',
+            '\u{115f}',
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{206a}',
+        ] {
+            let out = escape_bytes(format!("a{c}b").as_bytes());
+            assert!(
+                out.starts_with("a\\x") && out.ends_with('b'),
+                "{c:?}: {out}"
+            );
+            assert!(!out.contains(c), "{c:?}");
+        }
+        // Ordinary non-ASCII text is kept.
+        assert_eq!(escape_bytes("grüße-ñ-日本".as_bytes()), "grüße-ñ-日本");
         // 0x9b is the C1 CSI control when decoded as U+009B.
         assert_eq!(escape_bytes("\u{9b}".as_bytes()), "\\xc2\\x9b");
     }
