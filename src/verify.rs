@@ -415,82 +415,22 @@ pub fn verify_targets(
 ) -> Report {
     let listing = Listing::take(sys);
     let mut reports = Vec::with_capacity(targets.len());
-    let mut interrupted = false;
-
     for (idx, target) in targets.iter().enumerate() {
         on_event(VerifyEvent::Started(idx));
-        let mut report = TargetReport {
-            target_id: target.id,
-            name: target.name.clone(),
-            kind: target.kind,
-            device: None,
-            verdict: Verdict::Match,
-            warnings: Vec::new(),
-            untrusted: Vec::new(),
-            measurement: None,
-        };
-        let error = |e: crate::error::Error| Verdict::Error {
-            kind: e.kind(),
-            message: e.to_string(),
-        };
-
-        report.verdict = if cancel.load(Ordering::Relaxed) {
-            Verdict::Error {
-                kind: ErrorKind::Interrupted,
-                message: "interrupted before this target was measured".to_owned(),
-            }
-        } else {
-            match &listing {
-                Err(e) => Verdict::Error {
-                    kind: e.kind(),
-                    message: format!("cannot list devices: {e}"),
-                },
-                Ok(listing) => {
-                    if let Ok(Some(dev)) = resolve_target(&listing.devices, target) {
-                        report.device = Some(dev.path.display().to_string());
-                        report.untrusted =
-                            disk_in_use_reasons(&listing.devices, &listing.mounts, dev);
-                    }
-                    let progress = |done: u64, total: u64| {
-                        on_event(VerifyEvent::Progress(idx, done, total));
-                    };
-                    let ctx = MeasureCtx {
-                        sys,
-                        listing,
-                        progress: &progress,
-                        cancel,
-                    };
-                    match measure_for_verify(&ctx, target) {
-                        Err(e) => error(e),
-                        Ok(VerifyMeasurement::SizeChanged { old, new }) => {
-                            Verdict::Mismatch(Diff::RawSizeChanged { old, new })
-                        }
-                        Ok(VerifyMeasurement::Measured(m)) => {
-                            report.warnings = m.warnings;
-                            let verdict = match compare(&target.baseline, &m.measurement) {
-                                None => Verdict::Match,
-                                Some(diff) => Verdict::Mismatch(diff),
-                            };
-                            report.measurement = Some(m.measurement);
-                            verdict
-                        }
-                    }
-                }
-            }
-        };
-        if matches!(
-            report.verdict,
+        let progress = |done: u64, total: u64| on_event(VerifyEvent::Progress(idx, done, total));
+        let report = verify_one(sys, &listing, target, &progress, cancel);
+        on_event(VerifyEvent::Finished(idx, &report));
+        reports.push(report);
+    }
+    let interrupted = reports.iter().any(|r| {
+        matches!(
+            r.verdict,
             Verdict::Error {
                 kind: ErrorKind::Interrupted,
                 ..
             }
-        ) {
-            interrupted = true;
-        }
-        on_event(VerifyEvent::Finished(idx, &report));
-        reports.push(report);
-    }
-
+        )
+    });
     let mut overall = overall_of(&reports);
     // A run that was interrupted, or that covered only some of the enrolled
     // targets, says nothing about the rest of the machine: never a match.
@@ -502,6 +442,70 @@ pub fn verify_targets(
         overall,
         enrolled,
         interrupted,
+    }
+}
+
+/// Measure one target and compare it with its baseline.
+fn verify_one(
+    sys: &dyn System,
+    listing: &crate::error::Result<Listing>,
+    target: &Target,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    cancel: &AtomicBool,
+) -> TargetReport {
+    let mut device = None;
+    let mut untrusted = Vec::new();
+    let mut warnings = Vec::new();
+    let mut measurement = None;
+    let verdict = match listing {
+        _ if cancel.load(Ordering::Relaxed) => Verdict::Error {
+            kind: ErrorKind::Interrupted,
+            message: "interrupted before this target was measured".to_owned(),
+        },
+        Err(e) => Verdict::Error {
+            kind: e.kind(),
+            message: format!("cannot list devices: {e}"),
+        },
+        Ok(listing) => {
+            if let Ok(Some(dev)) = resolve_target(&listing.devices, target) {
+                device = Some(dev.path.display().to_string());
+                untrusted = disk_in_use_reasons(&listing.devices, &listing.mounts, dev);
+            }
+            let ctx = MeasureCtx {
+                sys,
+                listing,
+                progress,
+                cancel,
+            };
+            match measure_for_verify(&ctx, target) {
+                Err(e) => Verdict::Error {
+                    kind: e.kind(),
+                    message: e.to_string(),
+                },
+                Ok(VerifyMeasurement::SizeChanged { old, new }) => {
+                    Verdict::Mismatch(Diff::RawSizeChanged { old, new })
+                }
+                Ok(VerifyMeasurement::Measured(m)) => {
+                    warnings = m.warnings;
+                    let verdict = match compare(&target.baseline, &m.measurement) {
+                        None => Verdict::Match,
+                        Some(diff) => Verdict::Mismatch(diff),
+                    };
+                    measurement = Some(m.measurement);
+                    verdict
+                }
+            }
+        }
+    };
+    TargetReport {
+        target_id: target.id,
+        name: target.name.clone(),
+        kind: target.kind,
+        device,
+        verdict,
+        warnings,
+        untrusted,
+        measurement,
     }
 }
 
