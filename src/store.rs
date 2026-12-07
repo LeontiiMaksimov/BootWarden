@@ -166,8 +166,11 @@ impl StoreKey {
                         ErrorKind::StoreFormat,
                         format!(
                             "not enough memory for the key derivation, which needs {} MiB. Close \
-                             other programs or boot the live system with more RAM. A NEW store \
-                             can be created with less: `bootwarden init --kdf-memory-mib 64`",
+                             other programs or boot the live system with more RAM. When creating \
+                             a store, choose less with --kdf-memory-mib. When opening a store you \
+                             created with less than this (the default is 256 MiB), its header was \
+                             modified: treat the stick as tampered with, and do not create a new \
+                             store to get past this",
                             kdf.m_cost_kib / 1024
                         ),
                     )

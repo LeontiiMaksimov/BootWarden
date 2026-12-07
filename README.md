@@ -549,8 +549,12 @@ You ran BootWarden from a script or with input redirected. Use
 `--password-file FILE` or `--password-fd FD`.
 
 **`not enough memory for the key derivation, which needs 256 MiB`**
-Close other programs, or give the live system more RAM. A new store can be
-created with less: `bootwarden init --kdf-memory-mib 64`.
+Close other programs, or give the live system more RAM. When creating a
+store, choose less: `bootwarden init --kdf-memory-mib 64`. When opening
+an existing store, the amount comes from the store's header: if it is more
+than you chose when you created the store, someone changed the header.
+Treat the stick as tampered with; do not create a new store to get past
+the error, because a new store trusts whatever is on the disk now.
 
 **``the program `lsblk` was not found``**
 Install util-linux on the live system (`xbps-install util-linux` on Void

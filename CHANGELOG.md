@@ -74,6 +74,13 @@ Fixes from a review that attacked the tool as an evil maid would:
   mark, soft hyphen, Hangul fillers, variation selectors and tag
   characters, besides the controls and bidirectional marks escaped
   before.
+- **The out-of-memory message no longer suggests a new store** when an
+  existing store is opened. Its memory requirement comes from the store's
+  header; someone with brief access to the stick could raise it to make
+  unlocking fail on a small live system, and "create a new store" would
+  then lead to a fresh baseline of a possibly tampered disk. The message
+  now says that a requirement higher than the one chosen at creation means
+  the header was modified.
 
 ### Added
 
