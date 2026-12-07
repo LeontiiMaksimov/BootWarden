@@ -28,6 +28,8 @@ jobs:
         run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Test (command line only)
+        run: cargo test --locked --no-default-features
       - name: Release build
         run: cargo build --release --locked
       - name: Release binary contains no test seams
