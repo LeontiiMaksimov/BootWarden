@@ -725,7 +725,13 @@ fn enroll_single_devices_with_explicit_kinds_and_names() {
     // Enrolling the same thing twice is refused.
     let r = m.run(&["enroll", boot]);
     assert_eq!(r.code, 2);
-    assert!(r.stderr.contains("already enrolled"));
+    assert!(
+        r.stderr
+            .contains("already enrolled as target 'boot' (files)"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stderr.contains("bootwarden accept boot"));
     // By UUID, explicitly raw, with a name: allowed, with a warning.
     let r = m.run(&[
         "enroll",

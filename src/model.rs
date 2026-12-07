@@ -594,19 +594,24 @@ impl StoreData {
         if self.find(name).is_some() {
             return Err(Error::new(
                 ErrorKind::Usage,
-                format!("a target named '{name}' already exists"),
+                format!(
+                    "a target named '{name}' already exists; choose another name with --name NAME"
+                ),
             ));
         }
-        if self
+        if let Some(t) = self
             .targets
             .iter()
-            .any(|t| t.kind == kind && t.locator == locator)
+            .find(|t| t.kind == kind && t.locator == locator)
         {
             return Err(Error::new(
                 ErrorKind::Usage,
                 format!(
-                    "this device is already enrolled as a {} target",
-                    kind.name()
+                    "this device is already enrolled as target '{}' ({}). To store its current \
+                     state as the new baseline, run `bootwarden accept {}`",
+                    t.name,
+                    kind.name(),
+                    t.name
                 ),
             ));
         }
