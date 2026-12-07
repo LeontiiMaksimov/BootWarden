@@ -12,20 +12,25 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cli;
 pub mod codec;
 pub mod device;
 pub mod diff;
 pub mod efivars;
 pub mod error;
 pub mod layout;
+pub mod legacy;
 pub mod manifest;
 pub mod measure;
 pub mod model;
 pub mod mount;
 pub mod ops;
+pub mod password;
 pub mod raw;
 pub mod store;
 pub mod system;
+#[cfg(feature = "tui")]
+pub mod tui;
 pub mod util;
 pub mod verify;
 
