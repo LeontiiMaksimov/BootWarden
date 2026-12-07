@@ -59,10 +59,12 @@ Documentation: README.md, docs/THREAT_MODEL.md, docs/DESIGN.md";
 #[command(name = "bootwarden", version, after_long_help = AFTER_HELP, max_term_width = 100)]
 pub struct Cli {
     /// Path of the store file
+    ///
+    /// Without this option: $BOOTWARDEN_STORE if set and not empty, else
+    /// /var/lib/bootwarden/bootwarden.store.
     #[arg(
         long,
         global = true,
-        env = "BOOTWARDEN_STORE",
         value_name = "PATH",
         help_heading = "Global options"
     )]
@@ -209,13 +211,27 @@ pub enum Command {
         /// Name of the target
         target: String,
     },
-    /// Measure one target and store the result as its new baseline
+    /// Measure targets and store the results as their new baselines
     ///
-    /// Use this after a change you made yourself (kernel or bootloader
-    /// update). The differences are shown first and must be confirmed.
+    /// Use this after a change you made yourself, such as a kernel or boot
+    /// loader update. Every difference is shown first, with SHA-256 digests,
+    /// and nothing is stored until you type ACCEPT. If any named target
+    /// cannot be measured, nothing is stored.
+    #[command(after_help = "EXAMPLES:
+  bootwarden accept boot             one target
+  bootwarden accept boot esp         several targets, one confirmation
+  bootwarden accept --changed        every target that differs from its baseline")]
     Accept {
-        /// Name of the target
-        target: String,
+        /// Names of the targets (see `bootwarden status`)
+        #[arg(
+            value_name = "TARGET",
+            required_unless_present = "changed",
+            conflicts_with = "changed"
+        )]
+        targets: Vec<String>,
+        /// Every enrolled target that currently differs from its baseline
+        #[arg(long)]
+        changed: bool,
         /// Do not ask for confirmation (you are accepting without review)
         #[arg(long)]
         yes: bool,
@@ -271,7 +287,8 @@ impl Context {
         } else {
             Err(Error::new(
                 ErrorKind::NotRoot,
-                "this command reads block devices and mounts filesystems: run it as root",
+                "this command reads block devices and mounts filesystems, so it must run as \
+                 root: log in as root on the live system, or prefix the command with sudo",
             ))
         }
     }
@@ -342,15 +359,16 @@ fn cmd_init(ctx: &Context, args: &InitArgs) -> Result<i32> {
         return Err(Error::new(
             ErrorKind::StoreExists,
             format!(
-                "{} already exists; refusing to overwrite it",
+                "{} already exists; refusing to overwrite it. To use it, run `bootwarden status`. \
+                 To start over, move it away yourself first",
                 ctx.store_path.display()
             ),
         ));
     }
     err!("Creating a NEW store at {}.", ctx.store_path.display());
     err!(
-        "If you already had a store on this medium, stop now: it is missing, and that needs an \
-         explanation before you trust anything."
+        "This is right for a first setup. If you already had a store, stop (Ctrl-C): it is not \
+         at this path, and you need to find out why before you trust anything."
     );
     if let Some(w) = ops::store_location_warning(ctx.sys.as_ref(), &ctx.store_path) {
         err!("{w}");
@@ -359,7 +377,8 @@ fn cmd_init(ctx: &Context, args: &InitArgs) -> Result<i32> {
         err!("{n}");
     }
     err!(
-        "Choose a password of at least {} characters. There is no recovery if you forget it.",
+        "Choose a password of at least {} characters, different from your disk passphrase. \
+         There is no recovery if you forget it.",
         store::MIN_PASSWORD_CHARS
     );
     let pw = password::obtain_new(&ctx.password, "New store password")?;
@@ -370,22 +389,36 @@ fn cmd_init(ctx: &Context, args: &InitArgs) -> Result<i32> {
         kdf.m_cost_kib / 1024,
         kdf.t_cost
     );
-    out!("Next: `bootwarden devices`, then `bootwarden enroll`.");
+    out!("Next: `bootwarden devices` to find the internal disk, then");
+    out!("      `bootwarden enroll --recommended DISK` to record its baseline.");
     Ok(EXIT_MATCH)
 }
 
 fn cmd_devices(ctx: &Context) -> Result<i32> {
     ctx.require_root()?;
-    let devices = ctx.sys.list_devices()?;
-    let mounts = ctx.sys.mounts()?;
-    let cands = ops::candidates(&devices, ctx.sys.efivars_dir().is_some());
-    out!("Block devices:");
-    for d in &devices {
+    let listing = Listing::take(ctx.sys.as_ref())?;
+    let (devices, mounts) = (&listing.devices, &listing.mounts);
+    let cands = ops::candidates(devices, mounts, ctx.sys.efivars_dir().is_some());
+    out!("Disks and partitions:");
+    for d in devices {
         let depth = if d.is_top_level() {
             0
         } else {
             1 + usize::from(d.dev_type != "part")
         };
+        let mut desc = d.describe();
+        if d.is_top_level() {
+            let mut tags = Vec::new();
+            if d.tran.as_deref() == Some("usb") {
+                tags.push("USB");
+            }
+            if d.removable {
+                tags.push("removable");
+            }
+            if !tags.is_empty() {
+                desc.push_str(&format!(" [{}]", tags.join(", ")));
+            }
+        }
         let mut ids = Vec::new();
         if let Some(u) = &d.uuid {
             ids.push(format!("UUID={}", sanitize(u)));
@@ -394,9 +427,12 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
             ids.push(format!("PARTUUID={}", sanitize(p)));
         }
         if d.is_top_level() {
-            ids.push(device::DiskId::of(d).describe());
+            let id = device::DiskId::of(d);
+            if !id.is_empty() {
+                ids.push(id.describe());
+            }
         }
-        let mounted = device::mounts_of(d, &mounts);
+        let mounted = device::mounts_of(d, mounts);
         let mount_note = if mounted.is_empty() {
             String::new()
         } else {
@@ -409,13 +445,12 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
                     .join(", ")
             )
         };
-        out!(
-            "{}{}  {}{}",
-            "  ".repeat(depth + 1),
-            d.describe(),
-            ids.join(" "),
-            mount_note
-        );
+        let mut line = format!("{}{desc}", "  ".repeat(depth + 1));
+        if !ids.is_empty() {
+            line.push_str("  ");
+            line.push_str(&ids.join(" "));
+        }
+        out!("{line}{mount_note}");
     }
     out!();
     out!("What can be enrolled (* = recommended):");
@@ -423,57 +458,110 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
         out!("  nothing found");
     }
     for c in &cands {
-        let path = c.device(&devices).map_or_else(
+        let path = c.device(devices).map_or_else(
             || "(this machine)".to_owned(),
             |d| d.path.display().to_string(),
         );
         out!(
-            "  {} {:<24} --kind {:<12} {}",
+            "  {} {:<20} --kind {:<12} {}",
             if c.recommended { "*" } else { " " },
             sanitize(&path),
             c.kind.name(),
             c.reason
         );
     }
-    let in_use: Vec<String> = devices
-        .iter()
-        .filter(|d| d.is_top_level())
-        .flat_map(|d| verify::disk_in_use_reasons(&devices, &mounts, d))
-        .collect();
-    if !in_use.is_empty() {
-        out!();
-        for r in in_use {
-            out!("Note: {r}.");
+    // Why disks that have something to enroll get no recommendation.
+    let mut recommended_disks: Vec<&BlockDevice> = Vec::new();
+    let mut excluded = Vec::new();
+    for top in devices.iter().filter(|d| d.is_top_level()) {
+        let subtree = device::subtree_of(devices, top);
+        let on_disk: Vec<&ops::Candidate> = cands
+            .iter()
+            .filter(|c| {
+                c.device(devices)
+                    .is_some_and(|d| subtree.iter().any(|s| s.kname == d.kname))
+            })
+            .collect();
+        if on_disk.iter().any(|c| c.recommended) {
+            recommended_disks.push(top);
+        } else if !on_disk.is_empty()
+            && let Some(why) = ops::not_recommended_because(devices, mounts, top)
+        {
+            excluded.push(format!("{}: {why}", top.path.display()));
         }
-        out!("Enroll and verify the internal disk from the live USB, with nothing on it mounted.");
+    }
+    if !excluded.is_empty() {
+        out!();
+        out!("Nothing is recommended on these disks:");
+        for why in excluded {
+            out!("  {why}.");
+        }
+    }
+    out!();
+    if recommended_disks.is_empty() {
+        out!(
+            "No disk has recommended targets. The internal disk must be connected, and nothing \
+             on it may be mounted. You can still enroll a device by name: `bootwarden enroll \
+             DEVICE`."
+        );
+    } else {
+        out!(
+            "Next step: record the baseline of the internal disk (check that it is the right one):"
+        );
+        for d in recommended_disks {
+            out!(
+                "  bootwarden enroll --recommended {}",
+                sanitize(&d.path.to_string_lossy())
+            );
+        }
     }
     Ok(EXIT_MATCH)
+}
+
+/// One thing to enroll.
+struct Enrollment<'a> {
+    dev: Option<&'a BlockDevice>,
+    kind: TargetKind,
+    name: Option<&'a str>,
+    /// What it covers, for a recommended target.
+    covers: Option<&'a str>,
 }
 
 fn enroll_one(
     ctx: &Context,
     session: &mut Session,
     listing: &Listing,
-    dev: Option<&BlockDevice>,
-    kind: TargetKind,
-    name: Option<&str>,
+    what: &Enrollment<'_>,
+    notes: &mut Vec<String>,
 ) -> Result<()> {
-    let label = dev.map_or_else(
+    let label = what.dev.map_or_else(
         || "UEFI variables".to_owned(),
         |d| d.path.display().to_string(),
     );
     let progress = progress_printer(label);
-    let prepared =
-        ops::prepare_enroll(ctx.sys.as_ref(), listing, dev, kind, &progress, &ctx.cancel)?;
-    for line in prepared.enroll_into(&mut session.data, name, ctx.sys.now())? {
+    let prepared = ops::prepare_enroll(
+        ctx.sys.as_ref(),
+        listing,
+        what.dev,
+        what.kind,
+        &progress,
+        &ctx.cancel,
+    )?;
+    let enrolled = prepared.enroll_into(&mut session.data, what.name, ctx.sys.now())?;
+    for (i, line) in enrolled.lines.iter().enumerate() {
         out!("{line}");
+        if i == 0
+            && let Some(c) = what.covers
+        {
+            out!("    covers:        {c}");
+        }
     }
+    ops::push_distinct(notes, enrolled.notes);
     Ok(())
 }
 
 fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
     ctx.require_root()?;
-    let mut session = ctx.open()?;
     let recommended = args.recommended.is_some();
     if recommended && (args.name.is_some() || args.kind != KindArg::Auto) {
         return Err(Error::new(
@@ -481,37 +569,58 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
             "--recommended cannot be combined with --name or --kind",
         ));
     }
+    // Find the devices before asking for the password, so that a typo in
+    // a device name is reported at once.
     let listing = Listing::take(ctx.sys.as_ref())?;
     let name = args.name.as_deref();
-    // What to enroll: (device, kind, name).
-    let picks: Vec<(Option<&BlockDevice>, TargetKind, Option<&str>)> = if args.efivars {
-        vec![(None, TargetKind::EfiVars, name)]
+    // What to enroll: (device, kind, name, what it covers).
+    type Pick<'a> = (
+        Option<&'a BlockDevice>,
+        TargetKind,
+        Option<&'a str>,
+        Option<String>,
+    );
+    let picks: Vec<Pick> = if args.efivars {
+        vec![(None, TargetKind::EfiVars, name, None)]
     } else if let Some(disk_spec) = &args.recommended {
         let disk = listing.find(disk_spec)?;
         if !disk.is_top_level() {
             return Err(Error::new(
                 ErrorKind::Usage,
-                format!("{} is not a whole disk", disk.path.display()),
+                format!(
+                    "{} is a partition, not a whole disk. Give the disk it is on (see \
+                     `bootwarden devices`), or enroll just this partition with \
+                     `bootwarden enroll {}`",
+                    disk.path.display(),
+                    disk.path.display()
+                ),
             ));
         }
         let subtree = device::subtree_of(&listing.devices, disk);
-        let picks: Vec<_> = ops::candidates(&listing.devices, false)
+        let picks: Vec<_> = ops::candidates(&listing.devices, &listing.mounts, false)
             .into_iter()
             .filter(|c| c.recommended)
             .filter_map(|c| {
                 let dev = c.device(&listing.devices)?;
-                subtree
-                    .iter()
-                    .any(|d| d.kname == dev.kname)
-                    .then_some((Some(dev), c.kind, None))
+                subtree.iter().any(|d| d.kname == dev.kname).then_some((
+                    Some(dev),
+                    c.kind,
+                    None,
+                    Some(c.reason),
+                ))
             })
             .collect();
         if picks.is_empty() {
+            let why = ops::not_recommended_because(&listing.devices, &listing.mounts, disk)
+                .unwrap_or_else(|| {
+                    "it has no partition table or boot partitions that BootWarden knows".to_owned()
+                });
             return Err(Error::new(
                 ErrorKind::Usage,
                 format!(
-                    "nothing is recommended on {} (removable disks are never recommended; \
-                     enroll devices individually if you mean it)",
+                    "nothing is recommended on {}: {why}. Check with `bootwarden devices` that \
+                     this is the internal disk; to enroll something there anyway, name the \
+                     device: `bootwarden enroll DEVICE`",
                     disk.path.display()
                 ),
             ));
@@ -519,13 +628,21 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
         picks
     } else if let Some(spec) = &args.device {
         let dev = listing.find(spec)?;
-        vec![(Some(dev), args.kind.resolve(dev)?, name)]
+        vec![(Some(dev), args.kind.resolve(dev)?, name, None)]
     } else {
         Vec::new()
     };
+    let mut session = ctx.open()?;
     let mut failures = 0;
-    for (dev, kind, name) in picks {
-        match enroll_one(ctx, &mut session, &listing, dev, kind, name) {
+    let mut notes = Vec::new();
+    for (dev, kind, name, covers) in picks {
+        let what = Enrollment {
+            dev,
+            kind,
+            name,
+            covers: covers.as_deref(),
+        };
+        match enroll_one(ctx, &mut session, &listing, &what, &mut notes) {
             Ok(()) => {}
             // A single target's failure is the command's failure. Of the
             // recommended set, the others are still enrolled.
@@ -541,8 +658,19 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
         }
     }
     session.save()?;
+    if !notes.is_empty() {
+        out!();
+        for n in &notes {
+            out!("{n}");
+        }
+    }
+    out!();
     if failures > 0 {
-        out!("{failures} suggested target(s) could NOT be enrolled; they are not protected.");
+        out!(
+            "{} could NOT be enrolled; {} not protected.",
+            crate::util::count(failures, "suggested target", "suggested targets"),
+            if failures == 1 { "it is" } else { "they are" }
+        );
         return Ok(EXIT_ERROR);
     }
     out!(
@@ -556,13 +684,15 @@ fn confirm(yes: bool, word: &str, question: &str) -> Result<()> {
     if yes {
         return Ok(());
     }
-    let answer = password::prompt_line(&format!("{question} Type {word} to confirm: "))?;
+    let answer = password::prompt_line(&format!(
+        "{question}\nType {word} (in capitals) to confirm, anything else to cancel: "
+    ))?;
     if answer == word {
         Ok(())
     } else {
         Err(Error::new(
             ErrorKind::Usage,
-            "not confirmed; nothing was changed",
+            format!("not confirmed (you did not type {word}); nothing was changed"),
         ))
     }
 }
@@ -611,24 +741,73 @@ fn target_line(t: &TargetReport) -> String {
     format!("[{tag}] {} ({}{dev}): {detail}", t.name, t.kind.name())
 }
 
-fn print_report(report: &Report, full: bool) {
+/// How much of each difference to print.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// What changed and sizes, at most 20 lines per target (`verify`).
+    Brief,
+    /// Everything, with digests (`verify --full`, `diff`, `accept`).
+    Full,
+}
+
+fn print_diff(name: &str, diff: &verify::Diff, detail: Detail) {
+    let lines = diff.lines(detail == Detail::Full);
+    let limit = if detail == Detail::Full {
+        lines.len()
+    } else {
+        20
+    };
+    for l in lines.iter().take(limit) {
+        out!("    {l}");
+    }
+    if lines.len() > limit {
+        out!(
+            "    ... {} more lines: run `bootwarden diff {name}` to see them all",
+            lines.len() - limit
+        );
+    } else if detail == Detail::Brief {
+        out!("    (SHA-256 digests of these changes: `bootwarden diff {name}`)");
+    }
+}
+
+/// Print each target's result. Notes about an untrusted environment are
+/// the same for every target of a disk; they are printed once, by
+/// [`print_untrusted`].
+fn print_report(report: &Report, detail: Detail) {
     for t in &report.targets {
         out!("{}", target_line(t));
         if let Verdict::Mismatch(d) = &t.verdict {
-            let lines = d.lines();
-            let limit = if full { lines.len() } else { 20 };
-            for l in lines.iter().take(limit) {
-                out!("    {l}");
-            }
-            if lines.len() > limit {
-                out!(
-                    "    ... {} more; run `bootwarden diff {}` or use --full",
-                    lines.len() - limit,
-                    t.name
-                );
+            print_diff(&t.name, d, detail);
+        }
+        print_notes(&t.warnings, &[]);
+    }
+}
+
+fn print_untrusted(reasons: &[&str]) {
+    for r in reasons {
+        out!("NOT TRUSTWORTHY: {r}.");
+    }
+}
+
+/// The overall result: one unmistakable line, what it means, what to do.
+pub(crate) fn print_headline(h: &verify::Headline) {
+    out!("RESULT: {}", h.title);
+    out!("{}", h.text);
+    if h.level == verify::Level::Good {
+        for a in &h.advice {
+            out!("{a}");
+        }
+    } else {
+        out!("What to do now:");
+        for a in &h.advice {
+            out!("  - {a}");
+        }
+        if !h.causes.is_empty() {
+            out!("What legitimately causes such changes:");
+            for c in &h.causes {
+                out!("  - {c}");
             }
         }
-        print_notes(&t.warnings, &t.untrusted);
     }
 }
 
@@ -679,26 +858,32 @@ fn cmd_verify(ctx: &Context, args: &VerifyArgs) -> Result<i32> {
         &on_event,
         &ctx.cancel,
     );
-    if !args.quiet {
-        print_report(&report, args.full);
-        out!();
-    }
     let headline = report.headline();
-    out!("RESULT: {}", headline.title);
-    if !args.quiet {
-        out!("{}", headline.text);
-        if session.data.targets.is_empty() {
-            out!("No targets are enrolled. Run `bootwarden devices` and `bootwarden enroll`.");
+    if args.quiet {
+        out!("RESULT: {}", headline.title);
+    } else {
+        print_report(
+            &report,
+            if args.full {
+                Detail::Full
+            } else {
+                Detail::Brief
+            },
+        );
+        out!();
+        let untrusted = report.untrusted_reasons();
+        if !untrusted.is_empty() {
+            print_untrusted(&untrusted);
+            out!();
         }
+        print_headline(&headline);
     }
     let mut code = report.exit_code(args.allow_untrusted_env);
     if report.interrupted {
         return Ok(code);
     }
     if !args.no_record {
-        session
-            .data
-            .record_verification(&report.records(), report.overall, ctx.sys.now());
+        report.record_into(&mut session.data, ctx.sys.now());
         if let Err(e) = session.save() {
             err!(
                 "ERROR: the verification could not be recorded in the store: {e}\n\
@@ -711,6 +896,16 @@ fn cmd_verify(ctx: &Context, args: &VerifyArgs) -> Result<i32> {
         }
     }
     Ok(code)
+}
+
+fn print_baseline_line(t: &Target) {
+    out!(
+        "Baseline of '{}' ({}): accepted {} (revision {}).",
+        t.name,
+        t.kind.name(),
+        fmt_time(t.baseline_accepted_at),
+        t.baseline_revision,
+    );
 }
 
 fn cmd_diff(ctx: &Context, target: &str) -> Result<i32> {
@@ -729,14 +924,10 @@ fn cmd_diff(ctx: &Context, target: &str) -> Result<i32> {
         },
         &ctx.cancel,
     );
-    out!(
-        "Baseline of '{}' accepted {} (revision {}), digest {}",
-        t.name,
-        fmt_time(t.baseline_accepted_at),
-        t.baseline_revision,
-        hex(&t.baseline.digest())
-    );
-    print_report(&report, true);
+    print_baseline_line(t);
+    out!("File digests are SHA-256, the same values `sha256sum` prints.");
+    print_report(&report, Detail::Full);
+    print_untrusted(&report.untrusted_reasons());
     Ok(match &report.targets[0].verdict {
         Verdict::Match => {
             out!("No differences.");
@@ -746,46 +937,120 @@ fn cmd_diff(ctx: &Context, target: &str) -> Result<i32> {
                 EXIT_MATCH
             }
         }
-        Verdict::Mismatch(_) => verify::EXIT_MISMATCH,
+        Verdict::Mismatch(_) => {
+            out!();
+            out!(
+                "A {} target changes when {}.",
+                t.kind.name(),
+                t.kind.legitimate_changes()
+            );
+            out!(
+                "If you made every change listed above yourself, store them with \
+                 `bootwarden accept {}`. Nothing has been changed.",
+                t.name
+            );
+            verify::EXIT_MISMATCH
+        }
         Verdict::Error { kind, .. } if *kind == ErrorKind::Interrupted => EXIT_INTERRUPTED,
         Verdict::Error { .. } => EXIT_ERROR,
     })
 }
 
-fn cmd_accept(ctx: &Context, target: &str, yes: bool) -> Result<i32> {
+fn cmd_accept(ctx: &Context, names: &[String], changed: bool, yes: bool) -> Result<i32> {
     ctx.require_root()?;
     let mut session = ctx.open()?;
-    let t = session.data.require(target)?;
-    let progress = progress_printer(target.to_owned());
-    let cand = ops::prepare_accept(ctx.sys.as_ref(), t, &progress, &ctx.cancel)?;
-    out!(
-        "Current baseline of '{}': accepted {} (revision {}), digest {}",
-        t.name,
-        fmt_time(t.baseline_accepted_at),
-        t.baseline_revision,
-        hex(&t.baseline.digest())
-    );
-    print_notes(&cand.warnings, &cand.untrusted);
-    let Some(diff) = &cand.diff else {
-        out!("The target equals its baseline. Nothing to accept.");
-        return Ok(EXIT_MATCH);
+    let targets: Vec<Target> = if changed {
+        session.data.targets.clone()
+    } else {
+        let mut v: Vec<Target> = Vec::new();
+        for name in names {
+            let t = session.data.require(name)?;
+            if !v.iter().any(|x| x.id == t.id) {
+                v.push(t.clone());
+            }
+        }
+        v
     };
-    out!("Differences ({}):", diff.summary());
-    for l in diff.lines() {
-        out!("    {l}");
+    if targets.is_empty() {
+        out!("No targets are enrolled. Nothing to accept.");
+        return Ok(EXIT_MATCH);
     }
-    out!("New digest: {}", hex(&cand.measurement.digest()));
+    // Measure everything first: what is shown is what will be stored, and
+    // nothing is stored unless every target could be measured.
+    let mut candidates = Vec::new();
+    let mut failed = Vec::new();
+    for t in &targets {
+        let progress = progress_printer(t.name.clone());
+        match ops::prepare_accept(ctx.sys.as_ref(), t, &progress, &ctx.cancel) {
+            Ok(c) => candidates.push((t, c)),
+            Err(e) if targets.len() == 1 || e.kind() == ErrorKind::Interrupted => return Err(e),
+            Err(e) => {
+                out!("[ERROR   ] {} ({}): {e}", t.name, t.kind.name());
+                failed.push(t.name.as_str());
+            }
+        }
+    }
+    if !failed.is_empty() {
+        out!();
+        out!(
+            "Nothing was stored: {} could not be measured ({}). Fix that and run accept again.",
+            crate::util::count(failed.len(), "target", "targets"),
+            failed.join(", ")
+        );
+        return Ok(EXIT_ERROR);
+    }
+    out!("File digests are SHA-256, the same values `sha256sum` prints.");
+    let mut untrusted = Vec::new();
+    let mut to_store = Vec::new();
+    for (t, cand) in candidates {
+        ops::push_distinct(&mut untrusted, cand.untrusted.clone());
+        let Some(diff) = &cand.diff else {
+            if !changed {
+                out!("'{}' equals its baseline. Nothing to accept.", t.name);
+            }
+            continue;
+        };
+        print_baseline_line(t);
+        out!("Differences now ({}):", diff.summary());
+        print_diff(&t.name, diff, Detail::Full);
+        print_notes(&cand.warnings, &[]);
+        out!();
+        to_store.push(cand);
+    }
+    if to_store.is_empty() {
+        if changed {
+            out!("Every target equals its baseline. Nothing to accept.");
+        }
+        return Ok(EXIT_MATCH);
+    }
+    for u in &untrusted {
+        out!("NOT TRUSTWORTHY: {u}.");
+    }
+    let listed: Vec<String> = to_store.iter().map(|c| c.target.clone()).collect();
     confirm(
         yes,
         "ACCEPT",
-        "Storing this as the new baseline means these changes will be trusted from now on. \
-         Only do this for changes you made yourself.",
+        &format!(
+            "Store the current state of {} as the new baseline? Every change listed above will \
+             be trusted from now on. Only do this for changes you made yourself.",
+            listed
+                .iter()
+                .map(|n| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     )?;
-    session
-        .data
-        .accept_baseline(target, cand.measurement, ctx.sys.now())?;
+    let now = ctx.sys.now();
+    for cand in to_store {
+        session
+            .data
+            .accept_baseline(&cand.target, cand.measurement, now)?;
+    }
     session.save()?;
-    out!("New baseline stored for '{target}'.");
+    for n in &listed {
+        out!("New baseline stored for '{n}'.");
+    }
+    out!("Run `bootwarden verify` now: it must print RESULT: MATCH.");
     Ok(EXIT_MATCH)
 }
 
@@ -972,6 +1237,18 @@ fn make_system() -> Result<Arc<dyn System>> {
     Ok(Arc::new(crate::system::LinuxSystem))
 }
 
+/// The store path: `--store`, else `BOOTWARDEN_STORE` if set and not empty,
+/// else the default.
+fn store_path(option: Option<PathBuf>) -> PathBuf {
+    option
+        .or_else(|| {
+            std::env::var_os("BOOTWARDEN_STORE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
+}
+
 fn install_signal_flags(cancel: &Arc<AtomicBool>) {
     for sig in [
         signal_hook::consts::SIGINT,
@@ -989,9 +1266,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
     install_signal_flags(&cancel);
     let ctx = Context {
         sys: make_system()?,
-        store_path: cli
-            .store
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
+        store_path: store_path(cli.store),
         password: match (cli.password_file, cli.password_fd) {
             (Some(f), _) => PasswordSource::File(f),
             (None, Some(fd)) => PasswordSource::Fd(fd),
@@ -1007,7 +1282,11 @@ fn dispatch(cli: Cli) -> Result<i32> {
         Command::Remove { target, yes } => cmd_remove(&ctx, &target, yes),
         Command::Verify(a) => cmd_verify(&ctx, &a),
         Command::Diff { target } => cmd_diff(&ctx, &target),
-        Command::Accept { target, yes } => cmd_accept(&ctx, &target, yes),
+        Command::Accept {
+            targets,
+            changed,
+            yes,
+        } => cmd_accept(&ctx, &targets, changed, yes),
         Command::Status => cmd_status(&ctx),
         Command::Show { target } => cmd_show(&ctx, &target),
         Command::Log { limit } => cmd_log(&ctx, limit),

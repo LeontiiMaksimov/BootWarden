@@ -497,7 +497,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect, target_id: u32, scroll: usi
                     ));
                     lines.push(Line::default());
                     // Diff lines are already escaped by their producers.
-                    lines.extend(d.lines().into_iter().map(Line::from));
+                    lines.extend(d.lines(true).into_iter().map(Line::from));
                 }
             }
         }
@@ -625,7 +625,7 @@ fn draw_confirm(f: &mut Frame, area: Rect, kind: &ConfirmKind, input: &str) {
             if let Some(d) = &candidate.diff {
                 lines.push(Line::default());
                 lines.push(Line::from(format!("Changes: {}", d.summary())));
-                let all = d.lines();
+                let all = d.lines(false);
                 let room = usize::from(area.height).saturating_sub(14).max(3);
                 for l in all.iter().take(room) {
                     lines.push(Line::from(l.clone()));

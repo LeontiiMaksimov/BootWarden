@@ -8,7 +8,7 @@
 //! reviewed is what gets stored.
 
 use crate::device::{
-    self, BlockDevice, Locator, PARTTYPE_BIOS_BOOT, PARTTYPE_ESP, PARTTYPE_XBOOTLDR,
+    self, BlockDevice, Locator, MountEntry, PARTTYPE_BIOS_BOOT, PARTTYPE_ESP, PARTTYPE_XBOOTLDR,
     SUPPORTED_FILESYSTEMS,
 };
 use crate::error::{Error, ErrorKind, Result};
@@ -94,17 +94,43 @@ pub fn default_kind(dev: &BlockDevice) -> Result<TargetKind> {
     }
 }
 
+/// Why nothing on the whole disk `top` is recommended, if that is so: it
+/// is removable (probably the live USB), or this system has filesystems of
+/// it mounted (it is running from it, or the user mounted it by mistake).
+pub fn not_recommended_because(
+    devices: &[BlockDevice],
+    mounts: &[MountEntry],
+    top: &BlockDevice,
+) -> Option<String> {
+    if is_removable(devices, top) {
+        return Some("it is a removable or USB disk, probably the live USB".to_owned());
+    }
+    let mounted = device::subtree_of(devices, top)
+        .into_iter()
+        .any(|d| !device::mounts_of(d, mounts).is_empty());
+    mounted.then(|| {
+        "it has mounted filesystems: either this system runs from it (the live USB?), or \
+         something on it is mounted and must be unmounted first"
+            .to_owned()
+    })
+}
+
 /// List what could be enrolled on this machine, most relevant first within
-/// each disk. Removable disks are listed but never recommended (the live USB
-/// itself is not a target).
-pub fn candidates(devices: &[BlockDevice], efivars_available: bool) -> Vec<Candidate> {
+/// each disk. Nothing on a removable disk or a disk with mounted filesystems
+/// is recommended (see [`not_recommended_because`]): the live USB is never a
+/// target, and a baseline taken while a disk is in use cannot be trusted.
+pub fn candidates(
+    devices: &[BlockDevice],
+    mounts: &[MountEntry],
+    efivars_available: bool,
+) -> Vec<Candidate> {
     let mut out = Vec::new();
     for top in devices.iter().filter(|d| d.is_top_level()) {
         if !matches!(top.dev_type.as_str(), "disk" | "loop") || top.size == 0 {
             continue;
         }
-        let removable = is_removable(devices, top);
-        let rec = |wanted: bool| wanted && !removable;
+        let excluded = not_recommended_because(devices, mounts, top).is_some();
+        let rec = |wanted: bool| wanted && !excluded;
         if top.pttype.is_some() {
             out.push(Candidate {
                 kname: Some(top.kname.clone()),
@@ -112,7 +138,7 @@ pub fn candidates(devices: &[BlockDevice], efivars_available: bool) -> Vec<Candi
                 recommended: rec(true),
                 reason: "MBR boot code, partition table and the gap before the first partition"
                     .to_owned(),
-                suggested_name: format!("{}-head", top.kname),
+                suggested_name: "disk-head".to_owned(),
             });
         }
         if top.pttype.as_deref() == Some("gpt") {
@@ -121,7 +147,7 @@ pub fn candidates(devices: &[BlockDevice], efivars_available: bool) -> Vec<Candi
                 kind: TargetKind::BackupGpt,
                 recommended: rec(true),
                 reason: "backup partition table at the end of the disk".to_owned(),
-                suggested_name: format!("{}-backup-gpt", top.kname),
+                suggested_name: "backup-gpt".to_owned(),
             });
         }
         for dev in device::subtree_of(devices, top) {
@@ -148,7 +174,7 @@ pub fn candidates(devices: &[BlockDevice], efivars_available: bool) -> Vec<Candi
                     kind: TargetKind::LuksHeader,
                     recommended: rec(true),
                     reason: "LUKS header and keyslots".to_owned(),
-                    suggested_name: format!("{}-luks-header", dev.kname),
+                    suggested_name: "luks-header".to_owned(),
                 });
                 continue;
             }
@@ -236,35 +262,47 @@ pub fn note_lines(warnings: &[String], untrusted: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// What an enrollment reports to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enrolled {
+    /// What was enrolled and how it is recognised.
+    pub lines: Vec<String>,
+    /// Trust problems and other notes (see [`note_lines`]). The same note
+    /// often applies to every target of a disk, so callers show each
+    /// distinct note once.
+    pub notes: Vec<String>,
+}
+
+/// Add `lines` to `all`, skipping lines already present.
+pub fn push_distinct(all: &mut Vec<String>, lines: Vec<String>) {
+    for l in lines {
+        if !all.contains(&l) {
+            all.push(l);
+        }
+    }
+}
+
 impl Prepared {
     /// Store the measurement as the baseline of a new target, named `name`
     /// or, without one, a free name derived from the suggestion. Returns
-    /// the lines that report the enrollment to the user.
+    /// what to report to the user.
     pub fn enroll_into(
         self,
         data: &mut StoreData,
         name: Option<&str>,
         now: u64,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Enrolled> {
         let name = name.map_or_else(|| data.free_name(&self.suggested_name), str::to_owned);
-        let mut lines = vec![
+        let lines = vec![
             format!(
                 "Enrolled '{name}' ({}): {}",
                 self.kind.name(),
                 crate::util::sanitize(&self.description)
             ),
+            format!("    baseline:      {}", self.measurement.summary()),
             format!("    identified by: {}", self.locator.describe()),
-            format!("    baseline: {}", self.measurement.summary()),
-            format!(
-                "    digest:   {}",
-                crate::util::hex(&self.measurement.digest())
-            ),
         ];
-        lines.extend(
-            note_lines(&self.warnings, &self.untrusted)
-                .into_iter()
-                .map(|l| format!("    {l}")),
-        );
+        let notes = note_lines(&self.warnings, &self.untrusted);
         data.enroll(
             &name,
             self.kind,
@@ -273,13 +311,13 @@ impl Prepared {
             self.measurement,
             now,
         )?;
-        Ok(lines)
+        Ok(Enrolled { lines, notes })
     }
 }
 
 fn suggested_name(devices: &[BlockDevice], dev: Option<&BlockDevice>, kind: TargetKind) -> String {
     let efivars_available = dev.is_none();
-    candidates(devices, efivars_available)
+    candidates(devices, &[], efivars_available)
         .into_iter()
         .find(|c| c.kind == kind && c.kname.as_deref() == dev.map(|d| d.kname.as_str()))
         .map(|c| c.suggested_name)
@@ -503,7 +541,7 @@ mod tests {
     #[test]
     fn candidates_for_a_typical_disk() {
         let devs = parse_lsblk_json(SAMPLE).unwrap();
-        let c = candidates(&devs, true);
+        let c = candidates(&devs, &[], true);
         assert!(find(&c, "sda", TargetKind::DiskHead).unwrap().recommended);
         assert!(find(&c, "sda", TargetKind::BackupGpt).unwrap().recommended);
         let bios = find(&c, "sda1", TargetKind::Raw).unwrap();
@@ -542,7 +580,7 @@ mod tests {
         assert_eq!(last.kind, TargetKind::EfiVars);
         assert!(!last.recommended);
         assert!(
-            !candidates(&devs, false)
+            !candidates(&devs, &[], false)
                 .iter()
                 .any(|c| c.kind == TargetKind::EfiVars)
         );
@@ -551,6 +589,27 @@ mod tests {
         for cand in &c {
             crate::model::validate_name(&store.free_name(&cand.suggested_name)).unwrap();
         }
+    }
+
+    #[test]
+    fn nothing_is_recommended_on_a_disk_with_mounted_filesystems() {
+        let devs = parse_lsblk_json(SAMPLE).unwrap();
+        let mounts =
+            crate::device::parse_mountinfo("36 1 0:40 / /mnt rw - ext4 /dev/sda5 rw\n").unwrap();
+        let c = candidates(&devs, &mounts, false);
+        assert!(!c.iter().any(|c| c.recommended), "{c:?}");
+        // Still listed, so that it can be enrolled on purpose.
+        assert!(find(&c, "sda2", TargetKind::Files).is_some());
+        let sda = devs.iter().find(|d| d.kname == "sda").unwrap();
+        let why = not_recommended_because(&devs, &mounts, sda).unwrap();
+        assert!(why.contains("mounted"), "{why}");
+        let sdb = devs.iter().find(|d| d.kname == "sdb").unwrap();
+        assert!(
+            not_recommended_because(&devs, &[], sdb)
+                .unwrap()
+                .contains("live USB")
+        );
+        assert!(not_recommended_because(&devs, &[], sda).is_none());
     }
 
     #[test]
@@ -576,8 +635,8 @@ mod tests {
 
     #[test]
     fn candidates_handle_empty_and_odd_inputs() {
-        assert!(candidates(&[], false).is_empty());
-        assert_eq!(candidates(&[], true).len(), 1);
+        assert!(candidates(&[], &[], false).is_empty());
+        assert_eq!(candidates(&[], &[], true).len(), 1);
         // A partition whose parent is missing from the list is not top-level
         // and is simply not offered.
         let orphan = BlockDevice {
@@ -587,7 +646,7 @@ mod tests {
             size: 10,
             ..Default::default()
         };
-        assert!(candidates(&[orphan], false).is_empty());
+        assert!(candidates(&[orphan], &[], false).is_empty());
     }
 
     fn fake_disk(tmp: &TempDir) -> (FakeSystem, std::path::PathBuf) {
@@ -641,7 +700,7 @@ mod tests {
             panic!()
         };
         assert_eq!(r.length, 1 << 20);
-        assert_eq!(p.suggested_name, "sda1-luks-header");
+        assert_eq!(p.suggested_name, "luks-header");
         let p = prepare_enroll_spec(&sys, Some("sda"), TargetKind::DiskHead).unwrap();
         assert!(p.locator.whole_disk);
         assert!(p.warnings.is_empty());

@@ -282,8 +282,17 @@ pub struct RawDiff {
 }
 
 impl RawDiff {
-    /// Lines describing the difference, most significant first.
-    pub fn describe(&self) -> Vec<String> {
+    /// Number of contiguous changed ranges with one label, as listed by
+    /// [`Self::describe`].
+    pub fn changed_ranges(&self) -> usize {
+        self.segments
+            .chunk_by(|a, b| a.label == b.label && a.abs_offset + a.len == b.abs_offset)
+            .count()
+    }
+
+    /// Lines describing the difference, most significant first. The
+    /// region's SHA-256 values are included only with `digests`.
+    pub fn describe(&self, digests: bool) -> Vec<String> {
         let mut out = Vec::new();
         if let Some((old, new)) = self.device_size {
             out.push(format!("device size changed: {old} -> {new} bytes"));
@@ -293,12 +302,10 @@ impl RawDiff {
                 "measured region changed: offset {oo} length {ol} -> offset {no} length {nl}"
             ));
         }
-        if let Some((old, new)) = self.sha256 {
-            out.push(format!(
-                "region sha256 {} -> {}",
-                crate::util::hex(&old),
-                crate::util::hex(&new)
-            ));
+        if let Some((old, new)) = self.sha256.filter(|_| digests) {
+            out.push("SHA-256 of the whole region:".to_owned());
+            out.push(format!("  old    {}", crate::util::hex(&old)));
+            out.push(format!("  new    {}", crate::util::hex(&new)));
         }
         // Merge adjacent changed segments with the same label into ranges.
         let runs = self
@@ -461,7 +468,7 @@ mod tests {
         assert_eq!(d.segments.len(), 1);
         assert_eq!(d.segments[0].label, SegLabel::Gap);
         assert_eq!(d.segments[0].abs_offset, 100 * 512);
-        assert!(d.describe().iter().any(|l| l.contains("0xc800")));
+        assert!(d.describe(true).iter().any(|l| l.contains("0xc800")));
         img[100 * 512 + 3] ^= 1;
 
         // Back to the original: equal again.
@@ -598,7 +605,7 @@ mod tests {
         assert_eq!(d.device_size, Some((4096, 8192)));
         assert!(d.sha256.is_none());
         assert!(d.segments.is_empty());
-        assert!(d.describe()[0].contains("device size changed"));
+        assert!(d.describe(true)[0].contains("device size changed"));
     }
 
     #[test]

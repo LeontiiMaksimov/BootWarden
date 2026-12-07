@@ -359,7 +359,7 @@ fn enroll_verify_tamper_accept_flow() {
     let mut r = Rig::unlocked("tui-flow");
     r.enroll_recommended();
     let names: Vec<String> = r.app.targets().iter().map(|t| t.name.clone()).collect();
-    assert_eq!(names, ["sda-head", "sda-backup-gpt", "bios-boot", "boot"]);
+    assert_eq!(names, ["disk-head", "backup-gpt", "bios-boot", "boot"]);
     assert!(r.screen(120, 30).contains("NOT VERIFIED YET"));
 
     // Clean machine: match.
@@ -367,7 +367,7 @@ fn enroll_verify_tamper_accept_flow() {
     assert_eq!(r.app.headline.as_ref().unwrap().level, Level::Good);
     let screen = r.screen(140, 30);
     assert!(screen.contains("MATCH"));
-    assert!(screen.contains("All 4 target(s) equal their baselines"));
+    assert!(screen.contains("All 4 targets were measured completely"));
     assert_eq!(r.app.session.as_ref().unwrap().data.verify_count, 1);
 
     // Tamper with the initramfs and the gap.
@@ -376,7 +376,7 @@ fn enroll_verify_tamper_accept_flow() {
     img[100 * 512] ^= 1;
     fs::write(&r.m.disk, &img).unwrap();
     let boot_before = r.baseline("boot");
-    let head_before = r.baseline("sda-head");
+    let head_before = r.baseline("disk-head");
 
     // The mismatch is reported on every run and never becomes the baseline.
     for run in 2..=4u64 {
@@ -385,12 +385,9 @@ fn enroll_verify_tamper_accept_flow() {
         assert_eq!(h.title, "MISMATCH");
         assert_eq!(h.level, Level::Bad);
         assert_eq!(r.app.exit_code(), crate::verify::EXIT_MISMATCH);
-        assert!(
-            r.screen(140, 30)
-                .contains("Do NOT enter your disk passphrase")
-        );
+        assert!(h.advice[0].contains("Do NOT type your disk passphrase"));
         assert_eq!(r.baseline("boot"), boot_before);
-        assert_eq!(r.baseline("sda-head"), head_before);
+        assert_eq!(r.baseline("disk-head"), head_before);
         assert_eq!(r.app.session.as_ref().unwrap().data.verify_count, run);
     }
 
@@ -431,12 +428,12 @@ fn enroll_verify_tamper_accept_flow() {
     assert!(matches!(r.app.mode, Mode::Dashboard));
     assert_ne!(r.baseline("boot"), boot_before);
     // Only the selected target was re-baselined.
-    assert_eq!(r.baseline("sda-head"), head_before);
+    assert_eq!(r.baseline("disk-head"), head_before);
 
     r.press(ch('v'));
     assert_eq!(r.app.headline.as_ref().unwrap().title, "MISMATCH");
     let screen = r.screen(160, 30);
-    assert!(screen.contains("1 of 4 target(s) differ"));
+    assert!(screen.contains("1 of 4 targets differ"));
 
     // The changes are persisted: reopen the store from disk.
     let (rev, count) = {
@@ -494,7 +491,7 @@ fn remove_needs_confirmation() {
     r.type_str("REMOVE");
     r.press(key(KeyCode::Enter));
     assert_eq!(r.app.targets().len(), 3);
-    assert!(!r.app.targets().iter().any(|t| t.name == "sda-head"));
+    assert!(!r.app.targets().iter().any(|t| t.name == "disk-head"));
     // Removing the last row keeps the selection valid.
     r.app.selected = 2;
     r.press(ch('d'));

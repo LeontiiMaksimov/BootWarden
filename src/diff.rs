@@ -32,25 +32,44 @@ impl Change {
 
     /// One-line description with sizes and full digests, safe to print.
     pub fn describe(&self) -> String {
+        self.lines(true).join(" ")
+    }
+
+    /// Description, safe to print. The first line says what happened to
+    /// the path, with sizes. With `digests`, the SHA-256 of the content
+    /// follows on lines of its own ("sha256", or "old" and "new" for a
+    /// modified file), so that it can be compared with `sha256sum` output.
+    pub fn lines(&self, digests: bool) -> Vec<String> {
         let path = escape_bytes(&self.path);
+        let digest_line = |label: &str, e: &Entry| {
+            (digests && e.kind == EntryKind::File)
+                .then(|| format!("{DIGEST_INDENT}{label:<7}{}", hex(&e.digest)))
+        };
         match (&self.old, &self.new) {
-            (None, Some(n)) => format!("added     {path}  ({})", describe_entry(n)),
-            (Some(o), None) => format!("removed   {path}  (was {})", describe_entry(o)),
+            (None, Some(n)) => {
+                std::iter::once(format!("added     {path}  ({})", brief_entry(n, digests)))
+                    .chain(digest_line("sha256", n))
+                    .collect()
+            }
+            (Some(o), None) => std::iter::once(format!(
+                "removed   {path}  (was {})",
+                brief_entry(o, digests)
+            ))
+            .chain(digest_line("sha256", o))
+            .collect(),
             (Some(o), Some(n)) => {
                 let what = if o.kind != n.kind {
                     format!(
                         "type changed: {} -> {}",
-                        describe_entry(o),
-                        describe_entry(n)
+                        brief_entry(o, digests),
+                        brief_entry(n, digests)
                     )
                 } else {
                     match o.kind {
                         EntryKind::File => format!(
-                            "content changed: {} bytes sha256 {} -> {} bytes sha256 {}",
-                            o.size,
-                            hex(&o.digest),
-                            n.size,
-                            hex(&n.digest)
+                            "content changed, {} -> {}",
+                            size_text(o.size, digests),
+                            size_text(n.size, digests)
                         ),
                         EntryKind::Symlink => format!(
                             "link target changed: '{}' -> '{}'",
@@ -60,17 +79,33 @@ impl Change {
                         _ => "changed".to_owned(),
                     }
                 };
-                format!("modified  {path}  ({what})")
+                std::iter::once(format!("modified  {path}  ({what})"))
+                    .chain(digest_line("old", o))
+                    .chain(digest_line("new", n))
+                    .collect()
             }
-            (None, None) => format!("unchanged {path}"),
+            (None, None) => vec![format!("unchanged {path}")],
         }
     }
 }
 
-/// Describe one entry: type, size and digest where meaningful.
-pub fn describe_entry(e: &Entry) -> String {
+/// Indentation of a digest line under its change. Short, so that a line
+/// with a full SHA-256 digest fits in 80 columns.
+const DIGEST_INDENT: &str = "  ";
+
+/// A size: rounded for reading, or exact (next to digests, for checking).
+fn size_text(bytes: u64, exact: bool) -> String {
+    if bytes < 1024 || exact {
+        crate::util::count(bytes as usize, "byte", "bytes")
+    } else {
+        crate::util::human_size(bytes)
+    }
+}
+
+/// Describe one entry briefly: type and size, no digest.
+fn brief_entry(e: &Entry, exact: bool) -> String {
     match e.kind {
-        EntryKind::File => format!("file, {} bytes, sha256 {}", e.size, hex(&e.digest)),
+        EntryKind::File => format!("file, {}", size_text(e.size, exact)),
         EntryKind::Symlink => format!("symlink -> '{}'", escape_bytes(&e.link_target)),
         other => other.name().to_owned(),
     }

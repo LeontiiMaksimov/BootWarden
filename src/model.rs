@@ -75,6 +75,31 @@ impl TargetKind {
     pub fn needs_whole_disk(self) -> bool {
         matches!(self, Self::DiskHead | Self::BackupGpt)
     }
+
+    /// What legitimately changes a target of this kind, for the advice
+    /// shown after a mismatch. Completes "A {kind} target changes when ...".
+    pub fn legitimate_changes(self) -> &'static str {
+        match self {
+            Self::Files => "a kernel, initramfs or boot loader update writes new files",
+            Self::Raw => {
+                "the boot loader is reinstalled (for example grub-install) or, for a filesystem \
+                 measured in raw mode, it is mounted read-write"
+            }
+            Self::DiskHead => {
+                "the boot loader is reinstalled (for example grub-install) or the disk is \
+                 repartitioned. A kernel update alone does not change it"
+            }
+            Self::BackupGpt => "the disk is repartitioned. Updates do not change it",
+            Self::LuksHeader => {
+                "a LUKS passphrase or keyslot is added, changed or removed, or the device is \
+                 re-encrypted. Updates do not change it"
+            }
+            Self::EfiVars => {
+                "boot entries are edited, the firmware is updated, or (on some firmware) a USB \
+                 device is plugged in"
+            }
+        }
+    }
 }
 
 /// The result of measuring a target. Two measurements of the same target are
@@ -209,6 +234,23 @@ impl ResultCode {
             Self::Error => "ERROR",
         }
     }
+}
+
+/// Number of single-character insertions, deletions and substitutions that
+/// turn `a` into `b` (for "did you mean" hints).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb))
+                .min(prev[j + 1] + 1)
+                .min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// Outcome of a whole verification run.
@@ -484,10 +526,16 @@ impl StoreData {
             .position(|t| t.name == name)
             .ok_or_else(|| {
                 let known: Vec<&str> = self.targets.iter().map(|t| t.name.as_str()).collect();
+                let hint = known
+                    .iter()
+                    .filter(|k| edit_distance(k, name) <= 2)
+                    .min_by_key(|k| edit_distance(k, name))
+                    .map(|k| format!(" Did you mean '{k}'?"))
+                    .unwrap_or_default();
                 Error::new(
                     ErrorKind::Usage,
                     format!(
-                        "no target named '{}' (enrolled: {})",
+                        "no target named '{}'.{hint} Enrolled targets: {}",
                         crate::util::sanitize(name),
                         if known.is_empty() {
                             "none".to_owned()
@@ -651,6 +699,19 @@ impl StoreData {
     /// Record the outcome of a verification run. Updates timestamps, counters
     /// and last results. Never touches a baseline.
     pub fn record_verification(&mut self, records: &[VerifyRecord], overall: Overall, now: u64) {
+        self.record_verification_as(records, overall, overall.label(), now);
+    }
+
+    /// [`Self::record_verification`], with the result title the user was
+    /// shown (for example `PARTIAL MATCH`) in the event log. The log then
+    /// reads like the screen did, and says how the run counts.
+    pub fn record_verification_as(
+        &mut self,
+        records: &[VerifyRecord],
+        overall: Overall,
+        shown_title: &str,
+        now: u64,
+    ) {
         self.verify_count = self.verify_count.saturating_add(1);
         self.last_verify_at = Some(now);
         self.last_overall = Some(overall);
@@ -671,10 +732,14 @@ impl StoreData {
             }
         }
         let unchecked = self.targets.len().saturating_sub(records.len());
+        let title = if shown_title == overall.label() {
+            shown_title.to_owned()
+        } else {
+            format!("{shown_title} (counts as {})", overall.label())
+        };
         let detail = format!(
-            "#{} {}: {ok} match, {bad} mismatch, {err} error{}",
+            "#{} {title}: {ok} match, {bad} mismatch, {err} error{}",
             self.verify_count,
-            overall.label(),
             if unchecked > 0 {
                 format!(", {unchecked} not checked")
             } else {
@@ -773,9 +838,9 @@ impl StoreData {
     pub fn freshness_lines(&self) -> Vec<String> {
         vec![
             format!(
-                "Store created {}, saved {} times.",
+                "Store created {}, saved {}.",
                 crate::util::fmt_time(self.created_at),
-                self.generation
+                crate::util::count(self.generation as usize, "time", "times")
             ),
             format!(
                 "Verification counter: {}. Last verification: {}{}.",
@@ -1069,6 +1134,40 @@ pub(crate) mod tests {
         let mut s = sample();
         s.next_target_id = 1;
         assert!(StoreData::decode(&s.encode()).is_err());
+    }
+
+    #[test]
+    fn unknown_target_name_suggests_the_closest_one() {
+        assert_eq!(edit_distance("boot", "boot"), 0);
+        assert_eq!(edit_distance("boto", "boot"), 2);
+        assert_eq!(edit_distance("bot", "boot"), 1);
+        assert_eq!(edit_distance("", "esp"), 3);
+        let s = sample();
+        let first = s.targets[0].name.clone();
+        let typo = format!("{first}x");
+        let e = s.require(&typo).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Usage);
+        assert!(
+            e.to_string().contains(&format!("Did you mean '{first}'?")),
+            "{e}"
+        );
+        let e = s.require("completely-different").unwrap_err();
+        assert!(!e.to_string().contains("Did you mean"), "{e}");
+    }
+
+    #[test]
+    fn verification_log_carries_the_title_that_was_shown() {
+        let mut s = sample();
+        s.record_verification_as(&[], Overall::Incomplete, "PARTIAL MATCH", 5);
+        let last = s.events.last().unwrap();
+        assert!(
+            last.detail
+                .contains("PARTIAL MATCH (counts as NOT VERIFIED)"),
+            "{}",
+            last.detail
+        );
+        s.record_verification(&[], Overall::Mismatch, 6);
+        assert!(s.events.last().unwrap().detail.contains("#2 MISMATCH:"));
     }
 
     #[test]

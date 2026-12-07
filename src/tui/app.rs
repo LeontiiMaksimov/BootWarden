@@ -762,9 +762,7 @@ impl App {
         } else if let Some(session) = self.session.as_mut() {
             let now = (self.now)();
             let before = session.data.clone();
-            session
-                .data
-                .record_verification(&report.records(), report.overall, now);
+            report.record_into(&mut session.data, now);
             self.record_failed = false;
             if let Err(e) = session.save() {
                 session.data = before;
@@ -861,12 +859,14 @@ impl App {
         };
         let before = session.data.clone();
         let mut lines = Vec::new();
+        let mut notes = Vec::new();
         let (mut ok, mut failed) = (0usize, 0usize);
         for (row, result) in results {
             match result.and_then(|p| p.enroll_into(&mut session.data, None, now)) {
                 Ok(report) => {
                     ok += 1;
-                    lines.extend(report);
+                    lines.extend(report.lines);
+                    crate::ops::push_distinct(&mut notes, report.notes);
                 }
                 Err(e) => {
                     failed += 1;
@@ -880,6 +880,7 @@ impl App {
             }
             lines.push(String::new());
         }
+        lines.extend(notes);
         let saved = ok == 0 || self.save_or_revert(before);
         if !saved {
             lines.insert(
@@ -965,9 +966,13 @@ pub fn run_job(
             send(WorkerMsg::VerifyDone(report));
         }
         Job::ListCandidates => {
-            let result = sys.list_devices().map(|devices| {
-                let cands = crate::ops::candidates(&devices, sys.efivars_dir().is_some());
-                (devices, cands)
+            let result = Listing::take(sys).map(|listing| {
+                let cands = crate::ops::candidates(
+                    &listing.devices,
+                    &listing.mounts,
+                    sys.efivars_dir().is_some(),
+                );
+                (listing.devices, cands)
             });
             send(WorkerMsg::Candidates(result));
         }

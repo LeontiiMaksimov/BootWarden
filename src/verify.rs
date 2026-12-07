@@ -62,7 +62,16 @@ impl Diff {
     pub fn summary(&self) -> String {
         let count = |changes: &[Change], noun: &str| {
             let (a, r, m) = summarize(changes);
-            format!("{a} added, {r} removed, {m} modified {noun}")
+            let parts: Vec<String> = [(a, "added"), (r, "removed"), (m, "modified")]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, what)| format!("{n} {what}"))
+                .collect();
+            if parts.is_empty() {
+                format!("no {noun} changed")
+            } else {
+                format!("{} ({noun})", parts.join(", "))
+            }
         };
         match self {
             Self::Files {
@@ -70,7 +79,7 @@ impl Diff {
                 fs_uuid,
                 changes,
             } => {
-                let mut s = count(changes, "entries");
+                let mut s = count(changes, "files and directories");
                 if fstype.is_some() {
                     s.push_str(", filesystem type changed");
                 }
@@ -83,7 +92,11 @@ impl Diff {
                 if d.device_size.is_some() && d.sha256.is_none() {
                     "device size changed".to_owned()
                 } else if d.comparable {
-                    format!("{} changed segment(s)", d.segments.len())
+                    crate::util::count(
+                        d.changed_ranges(),
+                        "changed byte range",
+                        "changed byte ranges",
+                    )
                 } else {
                     "region changed".to_owned()
                 }
@@ -94,8 +107,10 @@ impl Diff {
         }
     }
 
-    /// Full description, one line per difference. Safe to print.
-    pub fn lines(&self) -> Vec<String> {
+    /// Every difference, one or more lines each. Safe to print. With
+    /// `digests`, file digests and region SHA-256 values are included (for
+    /// comparison with `sha256sum`); without, only what changed and sizes.
+    pub fn lines(&self, digests: bool) -> Vec<String> {
         match self {
             Self::Files {
                 fstype,
@@ -117,15 +132,15 @@ impl Diff {
                         crate::util::sanitize(n)
                     ));
                 }
-                out.extend(changes.iter().map(Change::describe));
+                out.extend(changes.iter().flat_map(|c| c.lines(digests)));
                 out
             }
-            Self::Raw(d) => d.describe(),
+            Self::Raw(d) => d.describe(digests),
             Self::RawSizeChanged { old, new } => vec![format!(
                 "device size changed: {old} -> {new} bytes; the measured region is no longer \
                  at the same place"
             )],
-            Self::EfiVars { changes } => changes.iter().map(Change::describe).collect(),
+            Self::EfiVars { changes } => changes.iter().flat_map(|c| c.lines(digests)).collect(),
             Self::Shape => vec!["the kind of measurement differs from the baseline".to_owned()],
         }
     }
@@ -253,76 +268,229 @@ impl Report {
         }
     }
 
-    /// The headline shown to the user.
-    pub fn headline(&self) -> Headline {
-        let n = self.targets.len();
-        let count = |f: fn(&Verdict) -> bool| self.targets.iter().filter(|t| f(&t.verdict)).count();
-        let mismatches = count(|v| matches!(v, Verdict::Mismatch(_)));
-        let errors = count(|v| matches!(v, Verdict::Error { .. }));
-        let (level, title, text) = match self.overall {
-            Overall::Mismatch => (
-                Level::Bad,
-                "MISMATCH",
-                format!(
-                    "{mismatches} of {n} target(s) differ from the baseline{}. Do NOT enter your \
-                     disk passphrase on this machine until every change is explained.",
-                    if errors > 0 {
-                        format!(", {errors} could not be measured")
-                    } else {
-                        String::new()
-                    }
-                ),
-            ),
+    /// The overall result to record in the store. A match measured while
+    /// the disk was in use is not a verified match, so it is recorded as
+    /// not verified, whatever the exit code.
+    pub fn recorded_overall(&self) -> Overall {
+        if self.overall == Overall::Match && self.untrusted() {
             Overall::Incomplete
-                if n > 0 && errors == 0 && !self.interrupted && n < self.enrolled =>
+        } else {
+            self.overall
+        }
+    }
+
+    /// Record this run in the store data: counters, per-target results and
+    /// an event that carries the title the user was shown.
+    pub fn record_into(&self, data: &mut crate::model::StoreData, now: u64) {
+        data.record_verification_as(
+            &self.records(),
+            self.recorded_overall(),
+            self.headline().title,
+            now,
+        );
+    }
+
+    /// Distinct reasons, over all targets, why the run cannot be trusted.
+    pub fn untrusted_reasons(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for r in self.targets.iter().flat_map(|t| &t.untrusted) {
+            if !out.contains(&r.as_str()) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    fn names_where(&self, f: fn(&Verdict) -> bool) -> Vec<&str> {
+        self.targets
+            .iter()
+            .filter(|t| f(&t.verdict))
+            .map(|t| t.name.as_str())
+            .collect()
+    }
+
+    /// The headline shown on the command line.
+    pub fn headline(&self) -> Headline {
+        self.headline_for(Interface::Cli)
+    }
+
+    /// The headline shown to the user: the overall result, one sentence on
+    /// what it means, what to do next (in the words of `ui`), and for a
+    /// mismatch what legitimately changes each kind of target that differs.
+    pub fn headline_for(&self, ui: Interface) -> Headline {
+        use crate::util::count;
+        let cli = ui == Interface::Cli;
+        let pick = |c: &str, t: &str| if cli { c.to_owned() } else { t.to_owned() };
+        let n = self.targets.len();
+        let mismatched = self.names_where(|v| matches!(v, Verdict::Mismatch(_)));
+        let failed = self.names_where(|v| matches!(v, Verdict::Error { .. }));
+        let unchecked = self.enrolled.saturating_sub(n);
+        const NO_PASSPHRASE: &str = "Do NOT type your disk passphrase on this machine.";
+        let mut causes = Vec::new();
+        let (level, title, text, advice) = match self.overall {
+            Overall::Mismatch => {
+                let mut text = format!(
+                    "{} of {} differ from the baseline: {}.",
+                    mismatched.len(),
+                    count(n, "target", "targets"),
+                    mismatched.join(", ")
+                );
+                if !failed.is_empty() {
+                    text.push_str(&format!(
+                        " {} could not be measured: {}.",
+                        count(failed.len(), "target", "targets"),
+                        failed.join(", ")
+                    ));
+                }
+                let mut kinds: Vec<TargetKind> = Vec::new();
+                for t in &self.targets {
+                    if matches!(t.verdict, Verdict::Mismatch(_)) && !kinds.contains(&t.kind) {
+                        kinds.push(t.kind);
+                    }
+                }
+                causes = kinds
+                    .into_iter()
+                    .map(|k| {
+                        format!(
+                            "A {} target changes when {}.",
+                            k.name(),
+                            k.legitimate_changes()
+                        )
+                    })
+                    .collect();
+                let advice = vec![
+                    NO_PASSPHRASE.to_owned(),
+                    pick(
+                        "If you made every one of these changes yourself, review them with \
+                         `bootwarden diff NAME` and store them with `bootwarden accept NAME`.",
+                        "If you made every change yourself: select the target, press Enter to \
+                         review it and a to accept it.",
+                    ),
+                    "If you cannot explain every change, assume the machine was tampered with \
+                     (README: \"What to do on a mismatch\")."
+                        .to_owned(),
+                ];
+                (Level::Bad, "MISMATCH", text, advice)
+            }
+            Overall::Incomplete
+                if n > 0 && failed.is_empty() && !self.interrupted && unchecked > 0 =>
             {
                 (
                     Level::Warn,
                     "PARTIAL MATCH",
                     format!(
-                        "The {n} selected target(s) equal their baselines, but {} enrolled \
-                         target(s) were NOT checked. This is not a verification of the machine; \
-                         run verify without target names.",
-                        self.enrolled - n
+                        "The {} you named equal their baselines, but {} enrolled {} NOT checked. \
+                         This is not a verification of the machine.",
+                        count(n, "target", "targets"),
+                        unchecked,
+                        if unchecked == 1 {
+                            "target was"
+                        } else {
+                            "targets were"
+                        }
                     ),
+                    vec![
+                        NO_PASSPHRASE.to_owned(),
+                        pick(
+                            "Run `bootwarden verify` without target names to check everything.",
+                            "Press v to verify every target.",
+                        ),
+                    ],
                 )
             }
-            Overall::Incomplete => (
-                Level::Bad,
-                "NOT VERIFIED",
-                if n == 0 {
-                    "No targets were verified. Nothing is known about this machine.".to_owned()
-                } else if self.interrupted {
-                    "Verification was interrupted. Nothing is known about the unmeasured targets."
-                        .to_owned()
-                } else {
-                    format!(
-                        "{errors} of {n} target(s) could not be measured completely. Treat this \
-                         as a failed verification."
+            Overall::Incomplete => {
+                let (text, next) = if n == 0 {
+                    (
+                        "No targets were verified. Nothing is known about this machine.".to_owned(),
+                        pick(
+                            "Enroll targets first: `bootwarden devices`, then `bootwarden enroll \
+                             --recommended DISK`.",
+                            "Press e to enroll targets first.",
+                        ),
                     )
-                },
-            ),
+                } else if self.interrupted {
+                    (
+                        "Verification was interrupted. Nothing is known about the targets that \
+                         were not finished."
+                            .to_owned(),
+                        pick(
+                            "Run `bootwarden verify` again and let it finish.",
+                            "Press v to verify again and let it finish.",
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} of {} could not be measured: {}. Nothing is known about {}.",
+                            failed.len(),
+                            count(n, "target", "targets"),
+                            failed.join(", "),
+                            if failed.len() == 1 { "it" } else { "them" }
+                        ),
+                        pick(
+                            "Read the ERROR lines for the cause (disk not connected, a \
+                             filesystem on it mounted, device changed), fix it and run \
+                             `bootwarden verify` again.",
+                            "Select the target and press Enter for the cause (disk not \
+                             connected, a filesystem on it mounted, device changed), fix it and \
+                             press v.",
+                        ),
+                    )
+                };
+                (
+                    Level::Bad,
+                    "NOT VERIFIED",
+                    text,
+                    vec![NO_PASSPHRASE.to_owned(), next],
+                )
+            }
             Overall::Match if self.untrusted() => (
                 Level::Warn,
                 "MATCH, BUT NOT TRUSTWORTHY",
-                "All measurements equal their baselines, but they were taken from a system \
-                 that is using the disk under test. A compromised system can fake this \
-                 result. Verify from the live USB."
+                "All measurements equal their baselines, but the disk under test has mounted \
+                 filesystems, so this system may be running from it. A compromised system can \
+                 fake this result."
                     .to_owned(),
+                vec![
+                    NO_PASSPHRASE.to_owned(),
+                    pick(
+                        "Unmount every filesystem of the disk under test (listed above) or boot \
+                         the live USB, then run `bootwarden verify` again.",
+                        "Unmount every filesystem of the disk under test (see the target's \
+                         details) or boot the live USB, then press v.",
+                    ),
+                ],
             ),
             Overall::Match => (
                 Level::Good,
                 "MATCH",
-                format!("All {n} target(s) equal their baselines."),
+                format!(
+                    "All {} measured completely and equal to their baselines.",
+                    if n == 1 {
+                        "1 target was".to_owned()
+                    } else {
+                        format!("{n} targets were")
+                    }
+                ),
+                vec!["You can power off, remove the stick and boot the internal disk.".to_owned()],
             ),
         };
         Headline {
             level,
             title,
             text,
+            advice,
+            causes,
             exit_code: self.exit_code(false),
         }
     }
+}
+
+/// Which interface a headline is worded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interface {
+    Cli,
+    Tui,
 }
 
 /// Severity of a headline.
@@ -338,7 +506,13 @@ pub enum Level {
 pub struct Headline {
     pub level: Level,
     pub title: &'static str,
+    /// What the result means, in one or two sentences.
     pub text: String,
+    /// What to do now, one instruction per line.
+    pub advice: Vec<String>,
+    /// For a mismatch: what legitimately changes each kind of target that
+    /// differs, to help decide whether a change is yours.
+    pub causes: Vec<String>,
     /// The run's exit code without `--allow-untrusted-env`.
     pub exit_code: i32,
 }
@@ -961,7 +1135,12 @@ mod tests {
         let h = rep.headline();
         assert_eq!(h.title, "PARTIAL MATCH");
         assert_ne!(h.level, Level::Good);
-        assert!(h.text.contains("3 enrolled target(s) were NOT checked"));
+        assert!(
+            h.text.contains("3 enrolled targets were NOT checked"),
+            "{}",
+            h.text
+        );
+        assert!(h.advice.iter().any(|a| a.contains("without target names")));
     }
 
     #[test]

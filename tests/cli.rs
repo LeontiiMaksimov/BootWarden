@@ -133,17 +133,23 @@ impl Machine {
     }
 
     fn cmd(&self) -> Command {
+        let mut c = self.bare_cmd();
+        c.arg("--store")
+            .arg(&self.store)
+            .arg("--password-file")
+            .arg(&self.pwfile);
+        c
+    }
+
+    /// The simulated machine, without a store path or a password source.
+    fn bare_cmd(&self) -> Command {
         let mut c = Command::new(BIN);
         c.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("BOOTWARDEN_TEST_LSBLK", &self.lsblk)
             .env("BOOTWARDEN_TEST_NOW", "1800000000")
             .current_dir(&self.tmp.0)
-            .stdin(Stdio::null())
-            .arg("--store")
-            .arg(&self.store)
-            .arg("--password-file")
-            .arg(&self.pwfile);
+            .stdin(Stdio::null());
         if let Some(mi) = &self.mountinfo {
             c.env("BOOTWARDEN_TEST_MOUNTINFO", mi);
         }
@@ -170,6 +176,10 @@ impl Machine {
         assert_eq!(r.code, 0, "enroll failed: {}", r.all());
         m
     }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    bootwarden::util::hex(&bootwarden::manifest::sha256(data))
 }
 
 fn flip_byte(path: &Path, offset: usize) {
@@ -347,7 +357,8 @@ fn verify_matches_then_mismatch_persists_until_accepted() {
     let r = m.run(&["verify"]);
     assert_eq!(r.code, 0, "{}", r.all());
     assert!(r.stdout.contains("RESULT: MATCH"));
-    assert!(r.stdout.contains("All 5 target(s) equal their baselines"));
+    assert!(r.stdout.contains("All 5 targets were measured completely"));
+    assert!(r.stdout.contains("You can power off, remove the stick"));
 
     // Evil maid: replace the initramfs and drop in a new loader.
     fs::write(m.boot.join("initramfs-6.6.img"), b"initramfs+keylogger").unwrap();
@@ -362,8 +373,18 @@ fn verify_matches_then_mismatch_persists_until_accepted() {
         assert!(r.stdout.contains("[MISMATCH] esp"));
         assert!(r.stdout.contains("initramfs-6.6.img"));
         assert!(r.stdout.contains("EFI/BOOT/evil.efi"));
-        assert!(r.stdout.contains("[MATCH   ] sda-head"));
-        assert!(r.stdout.contains("Do NOT enter your disk passphrase"));
+        assert!(r.stdout.contains("[MATCH   ] disk-head"));
+        assert!(r.stdout.contains("Do NOT type your disk passphrase"));
+        assert!(r.stdout.contains("What to do now:"));
+        assert!(
+            r.stdout.contains("differ from the baseline: esp, boot"),
+            "{}",
+            r.stdout
+        );
+        // verify lists what changed, with sizes; digests are on demand.
+        assert!(r.stdout.contains("content changed, 9 bytes -> 19 bytes"));
+        assert!(!r.stdout.contains("sha256"), "{}", r.stdout);
+        assert!(r.stdout.contains("`bootwarden diff boot`"));
     }
 
     // diff explains and is read-only.
@@ -371,7 +392,12 @@ fn verify_matches_then_mismatch_persists_until_accepted() {
     assert_eq!(r.code, 1);
     assert!(r.stdout.contains("modified  initramfs-6.6.img"));
     // sha256("initramfs") and sha256("initramfs+keylogger")
-    assert!(r.stdout.contains("content changed: 9 bytes sha256"));
+    assert!(r.stdout.contains("content changed, 9 bytes -> 19 bytes"));
+    let old = sha256_hex(b"initramfs");
+    let new = sha256_hex(b"initramfs+keylogger");
+    assert!(r.stdout.contains(&format!("old    {old}")), "{}", r.stdout);
+    assert!(r.stdout.contains(&format!("new    {new}")), "{}", r.stdout);
+    assert!(r.stdout.contains("bootwarden accept boot"));
     assert_eq!(m.run(&["verify", "boot"]).code, 1);
 
     // Accept only /boot; the ESP stays a mismatch.
@@ -403,9 +429,9 @@ fn raw_regions_detect_boot_code_and_gap_changes() {
     flip_byte(&m.disk, 3);
     let r = m.run(&["verify"]);
     assert_eq!(r.code, 1, "{}", r.all());
-    assert!(r.stdout.contains("[MISMATCH] sda-head"));
+    assert!(r.stdout.contains("[MISMATCH] disk-head"));
     assert!(r.stdout.contains("MBR boot code"));
-    assert!(r.stdout.contains("[MATCH   ] sda-backup-gpt"));
+    assert!(r.stdout.contains("[MATCH   ] backup-gpt"));
     flip_byte(&m.disk, 3);
     assert_eq!(m.run(&["verify"]).code, 0);
 
@@ -429,7 +455,7 @@ fn raw_regions_detect_boot_code_and_gap_changes() {
     flip_byte(&m.disk, len - 100);
     let r = m.run(&["verify"]);
     assert_eq!(r.code, 1);
-    assert!(r.stdout.contains("[MISMATCH] sda-backup-gpt"));
+    assert!(r.stdout.contains("[MISMATCH] backup-gpt"));
     assert!(r.stdout.contains("backup GPT header"));
     flip_byte(&m.disk, len - 100);
 
@@ -488,7 +514,7 @@ fn empty_store_does_not_verify() {
     let r = m.run(&["verify"]);
     assert_eq!(r.code, 3);
     assert!(r.stdout.contains("RESULT: NOT VERIFIED"));
-    assert!(r.stdout.contains("No targets are enrolled"));
+    assert!(r.stdout.contains("Enroll targets first"), "{}", r.stdout);
     assert_eq!(m.run(&["verify", "--quiet"]).code, 3);
 }
 
@@ -730,7 +756,7 @@ fn enroll_single_devices_with_explicit_kinds_and_names() {
     let r = m.run(&["status"]);
     assert!(r.stdout.contains("boot (files)"));
     assert!(r.stdout.contains("head (disk-head)"));
-    assert!(r.stdout.contains("sda-backup-gpt (backup-gpt)"));
+    assert!(r.stdout.contains("backup-gpt (backup-gpt)"));
     assert!(!r.stdout.contains("esp-strict"));
     assert_eq!(m.run(&["verify"]).code, 0);
 
@@ -780,7 +806,7 @@ fn show_lists_plain_sha256_digests() {
     assert!(r.stdout.contains("vmlinuz -> vmlinuz-6.6"));
     assert!(r.stdout.contains("grub/"));
 
-    let r = m.run(&["show", "sda-head"]);
+    let r = m.run(&["show", "disk-head"]);
     assert!(r.stdout.contains("MBR boot code"));
     assert!(r.stdout.contains("primary GPT header"));
     assert!(r.stdout.contains("offset 0 length 1048576"));
@@ -1001,4 +1027,126 @@ fn two_processes_cannot_use_the_store_at_once() {
     let _ = holder.wait();
     assert_eq!(r.code, 4, "{}", r.all());
     assert!(r.stderr.contains("in use by another BootWarden process"));
+}
+
+#[test]
+fn accept_several_targets_or_every_changed_one_after_one_review() {
+    let m = Machine::enrolled("accept-many");
+    fs::write(m.boot.join("vmlinuz-6.7"), b"new kernel").unwrap();
+    fs::write(m.esp.join("EFI/BOOT/BOOTX64.EFI"), b"new shim").unwrap();
+    assert_eq!(m.run(&["verify"]).code, 1);
+
+    // Nothing named and no --changed: usage error.
+    assert_eq!(m.run(&["accept"]).code, 2);
+
+    // Without a terminal and without --yes nothing is stored.
+    let r = m.run(&["accept", "--changed"]);
+    assert_eq!(r.code, 2, "{}", r.all());
+    assert!(r.stdout.contains("Baseline of 'esp'"), "{}", r.stdout);
+    assert!(r.stdout.contains("Baseline of 'boot'"));
+    assert!(!r.stdout.contains("Baseline of 'disk-head'"));
+    assert!(
+        r.stdout
+            .contains(&format!("sha256 {}", sha256_hex(b"new kernel")))
+    );
+    assert!(r.stderr.contains("nothing was changed"), "{}", r.stderr);
+    assert_eq!(m.run(&["verify"]).code, 1);
+
+    // A target that equals its baseline is skipped, not an error.
+    let r = m.run(&["accept", "disk-head", "boot", "--yes"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("'disk-head' equals its baseline"));
+    assert!(r.stdout.contains("New baseline stored for 'boot'"));
+    assert!(!r.stdout.contains("New baseline stored for 'disk-head'"));
+    assert_eq!(m.run(&["verify"]).code, 1, "esp still differs");
+
+    let r = m.run(&["accept", "--changed", "--yes"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("New baseline stored for 'esp'"));
+    assert!(r.stdout.contains("it must print RESULT: MATCH"));
+    assert_eq!(m.run(&["verify"]).code, 0);
+    let r = m.run(&["accept", "--changed", "--yes"]);
+    assert_eq!(r.code, 0);
+    assert!(r.stdout.contains("Nothing to accept"));
+}
+
+#[test]
+fn accept_stores_nothing_if_any_named_target_cannot_be_measured() {
+    let m = Machine::enrolled("accept-partial");
+    fs::write(m.boot.join("vmlinuz-6.7"), b"new kernel").unwrap();
+    fs::remove_file(&m.bios).unwrap();
+    let before = fs::read(&m.store).unwrap();
+    let r = m.run(&["accept", "boot", "bios-boot", "--yes"]);
+    assert_eq!(r.code, 3, "{}", r.all());
+    assert!(r.stdout.contains("Nothing was stored"), "{}", r.stdout);
+    assert_eq!(fs::read(&m.store).unwrap(), before);
+}
+
+#[test]
+fn devices_names_the_next_step_and_typos_get_plain_errors() {
+    let m = Machine::new("next-step");
+    m.init();
+    let r = m.run(&["devices"]);
+    assert_eq!(r.code, 0, "{}", r.all());
+    assert!(r.stdout.contains("Next step"), "{}", r.stdout);
+    assert!(r.stdout.contains(&format!(
+        "bootwarden enroll --recommended {}",
+        m.disk.display()
+    )));
+
+    // A wrong device name is reported before the password is needed.
+    // (No password source and no terminal: asking would fail differently.)
+    let r = m
+        .bare_cmd()
+        .arg("--store")
+        .arg(&m.store)
+        .args(["enroll", "--recommended", "/dev/nonexistent"])
+        .output()
+        .map(ran)
+        .unwrap();
+    assert_eq!(r.code, 3, "{}", r.all());
+    assert!(r.stderr.contains("no block device matches"), "{}", r.stderr);
+    assert!(!r.stderr.contains("password"), "{}", r.stderr);
+
+    // A partition given where a disk is expected says what to do instead.
+    let r = m.run(&["enroll", "--recommended", &m.esp.display().to_string()]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr.contains("is a partition, not a whole disk"),
+        "{}",
+        r.stderr
+    );
+
+    // Typo in a target name: a suggestion.
+    let m = Machine::enrolled("typo");
+    let r = m.run(&["diff", "bot"]);
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("Did you mean 'boot'?"), "{}", r.stderr);
+}
+
+#[test]
+fn an_empty_store_variable_means_the_default_path() {
+    let m = Machine::new("empty-env");
+    let r = m
+        .bare_cmd()
+        .env("BOOTWARDEN_STORE", "")
+        .args(["status"])
+        .output()
+        .map(ran)
+        .unwrap();
+    assert_eq!(r.code, 4, "{}", r.all());
+    assert!(
+        r.stderr.contains("/var/lib/bootwarden/bootwarden.store"),
+        "{}",
+        r.stderr
+    );
+    // A directory given as the store says what to give instead.
+    let r = m
+        .bare_cmd()
+        .args(["--store", &m.tmp.0.display().to_string(), "status"])
+        .output()
+        .map(ran)
+        .unwrap();
+    assert_eq!(r.code, 4);
+    assert!(r.stderr.contains("is a directory"), "{}", r.stderr);
 }
