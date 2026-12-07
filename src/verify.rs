@@ -1146,6 +1146,48 @@ mod tests {
     }
 
     #[test]
+    fn partition_table_inside_a_measured_filesystem_is_an_error() {
+        let r = rig();
+        let probe = |pt: Option<&str>| {
+            let mut pairs = vec![
+                ("TYPE".to_owned(), "ext4".to_owned()),
+                ("UUID".to_owned(), "fs-boot".to_owned()),
+                ("PART_ENTRY_UUID".to_owned(), "part-2".to_owned()),
+            ];
+            if let Some(pt) = pt {
+                pairs.push(("PTTYPE".to_owned(), pt.to_owned()));
+            }
+            crate::device::Probe::Found(pairs)
+        };
+        let set = |p: crate::device::Probe| {
+            r.sys
+                .devices
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|d| d.kname == "sda2")
+                .unwrap()
+                .apply_probe(&p);
+        };
+        set(probe(None));
+        assert_eq!(run(&r).overall, Overall::Match);
+        // An Apple map or an MBR planted in the boot block of /boot: GRUB
+        // may find a filesystem through it that Linux never shows.
+        for pt in ["dos", "mac"] {
+            set(probe(Some(pt)));
+            let rep = run(&r);
+            let Verdict::Error { kind, message } = verdict(&rep, "boot") else {
+                panic!("expected error");
+            };
+            assert_eq!(*kind, ErrorKind::Unsupported);
+            assert!(message.contains("partition table"), "{message}");
+            assert!(message.contains("tampering"), "{message}");
+            assert_eq!(rep.overall, Overall::Incomplete);
+        }
+        assert_eq!(r.sys.open_mounts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn unsupported_filesystem_is_an_error() {
         let r = rig();
         r.sys

@@ -56,6 +56,12 @@ Fixes from a review that attacked the tool as an evil maid would:
   btrfs is now always mounted at its top level (`subvolid=5`), with every
   subvolume below it measured. A btrfs target whose default subvolume is
   not the top level shows as a mismatch once after upgrading.
+- **A partition table hidden in a filesystem's boot sector went
+  unnoticed.** GRUB looks for partition tables inside partitions and finds
+  filesystems by UUID on whatever it finds; Linux ignores them, so a copy
+  of `/boot` reachable that way was invisible to BootWarden. File mode now
+  refuses, as an error, a filesystem whose first sector reads as a
+  partition table or for which `blkid` reports one.
 - **A second bootable disk went unnoticed.** Verification checked only the
   enrolled targets, so a disk or USB stick the attacker added, with a boot
   loader of its own placed first in the boot order, left the result at

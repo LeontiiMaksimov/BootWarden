@@ -144,6 +144,46 @@ fn make_private_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Refuse a filesystem whose first sector also reads as a partition table
+/// (see [`crate::layout::has_partition_table`]): a boot loader may follow
+/// it to a filesystem that file mode never sees.
+fn refuse_hidden_partition_table(dev: &BlockDevice) -> Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOCTTY.bits())
+        .open(&dev.path)
+        .map_err(|e| mount_err(format!("cannot open {}: {e}", dev.path.display())))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| mount_err(format!("cannot stat {}: {e}", dev.path.display())))?;
+    if !meta.file_type().is_block_device() {
+        return Err(mount_err(format!(
+            "{} is not a block device",
+            dev.path.display()
+        )));
+    }
+    crate::system::check_dev_number(dev, meta.rdev())?;
+    let mut sector = [0u8; 512];
+    f.read_exact(&mut sector)
+        .map_err(|e| mount_err(format!("cannot read {}: {e}", dev.path.display())))?;
+    if crate::layout::has_partition_table(&sector) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the first sector of {} holds a partition table besides the filesystem. Linux \
+                 ignores it, but a boot loader may follow it to a filesystem that file mode \
+                 never sees. Normal installers do not create this: treat it as tampering unless \
+                 you know why it is there, and do not enroll this filesystem again to get past \
+                 it. A raw target on this partition measures every byte",
+                dev.path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A mounted filesystem. Unmounts and removes its directories on drop.
 pub struct MountGuard {
     base: PathBuf,
@@ -159,6 +199,7 @@ impl MountGuard {
     /// Mount `dev` read-only and verify the result.
     pub fn mount(dev: &BlockDevice, fstype: &str) -> Result<Self> {
         let candidates = mount_data_candidates(fstype)?;
+        refuse_hidden_partition_table(dev)?;
         let mut warnings = Vec::new();
         if !enter_private_namespace() {
             warnings.push(
@@ -537,6 +578,66 @@ mod tests {
             assert!(!base.exists());
             // Wrong filesystem type fails and cleans up.
             assert!(LinuxSystem.mount_readonly(&dev, "xfs").is_err());
+        });
+        let _ = Command::new("losetup").arg("-d").arg(&loopdev).status();
+        result.unwrap();
+    }
+
+    /// A partition table planted in the unused boot sector of a filesystem
+    /// makes file mode refuse the filesystem before mounting it.
+    /// Needs root, mkfs.ext4 and a free loop device.
+    #[test]
+    #[ignore = "needs root, mkfs.ext4 and loop devices"]
+    fn filesystem_with_a_hidden_partition_table_is_refused() {
+        use crate::system::{LinuxSystem, System};
+        use crate::testutil::TempDir;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::process::Command;
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: not root");
+            return;
+        }
+        let t = TempDir::new("nested-pt");
+        let img = t.path().join("fs.img");
+        fs::File::create(&img).unwrap().set_len(32 << 20).unwrap();
+        assert!(
+            Command::new("mkfs.ext4")
+                .args(["-q", "-F"])
+                .arg(&img)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // ext4 leaves its first 1024 bytes unused: put one MBR entry there.
+        let mut f = fs::OpenOptions::new().write(true).open(&img).unwrap();
+        f.seek(SeekFrom::Start(446)).unwrap();
+        let mut entry = [0u8; 16];
+        entry[4] = 0x83;
+        entry[8..12].copy_from_slice(&2048u32.to_le_bytes());
+        entry[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        f.write_all(&entry).unwrap();
+        f.seek(SeekFrom::Start(510)).unwrap();
+        f.write_all(&[0x55, 0xAA]).unwrap();
+        drop(f);
+        let out = Command::new("losetup")
+            .args(["-f", "--show"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup failed");
+        let loopdev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let result = std::panic::catch_unwind(|| {
+            let listing = crate::system::Listing::take(&LinuxSystem).unwrap();
+            let dev = listing
+                .devices
+                .iter()
+                .find(|d| d.path == Path::new(&loopdev))
+                .unwrap()
+                .clone();
+            assert_eq!(dev.fstype.as_deref(), Some("ext4"));
+            let e = LinuxSystem.mount_readonly(&dev, "ext4").err().unwrap();
+            assert_eq!(e.kind(), ErrorKind::Unsupported);
+            assert!(e.to_string().contains("partition table"), "{e}");
         });
         let _ = Command::new("losetup").arg("-d").arg(&loopdev).status();
         result.unwrap();

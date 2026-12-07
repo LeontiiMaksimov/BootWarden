@@ -241,6 +241,30 @@ pub fn parse_mbr(sector0: &[u8; 512]) -> Option<Mbr> {
     Some(Mbr { entries })
 }
 
+/// Does the first sector of a filesystem also read as a partition table
+/// that a boot loader would accept? The `0x55AA` signature, a boot flag of
+/// `0x00` or `0x80` in all four entries (GRUB's own validity test) and at
+/// least one entry that is in use.
+///
+/// Linux ignores a partition table inside a partition, so the filesystem
+/// is all that file mode sees. GRUB looks for partition tables inside
+/// partitions too, and finds filesystems by UUID on whatever it finds: a
+/// table planted in the unused part of a boot sector could lead it to a
+/// copy of `/boot` that BootWarden never sees. Normal filesystems leave
+/// these bytes zero (or, in boot sectors written by Windows, fill them with
+/// text that fails the boot flag test).
+pub fn has_partition_table(sector0: &[u8; 512]) -> bool {
+    let Some(mbr) = parse_mbr(sector0) else {
+        return false;
+    };
+    let flags_valid = (0..4).all(|i| matches!(sector0[446 + i * 16], 0x00 | 0x80));
+    flags_valid
+        && mbr
+            .entries
+            .iter()
+            .any(|e| e.part_type != 0 && e.sectors != 0)
+}
+
 /// The fields of a primary GPT that matter for planning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gpt {
@@ -782,6 +806,27 @@ mod tests {
     use super::testimg::*;
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn partition_table_inside_a_boot_sector_is_recognised() {
+        let mut s = [0u8; 512];
+        // No signature, or a signature with empty entries: a plain
+        // filesystem boot sector.
+        assert!(!has_partition_table(&s));
+        s[510] = 0x55;
+        s[511] = 0xAA;
+        assert!(!has_partition_table(&s));
+        // One entry in use: a table a boot loader would follow.
+        s[446 + 4] = 0x83;
+        s[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        assert!(has_partition_table(&s));
+        // A protective GPT entry counts as well.
+        s[446 + 4] = 0xEE;
+        assert!(has_partition_table(&s));
+        // Boot code or message text in the entry area fails the flag test.
+        s[446 + 16] = b'D';
+        assert!(!has_partition_table(&s));
+    }
 
     #[test]
     fn crc32_known_answers() {

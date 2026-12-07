@@ -55,6 +55,25 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
             ),
         ));
     }
+    // The direct probe found a partition table inside this partition (a
+    // whole disk naturally has one). Linux ignores it; a boot loader may
+    // follow it to a filesystem that file mode never sees.
+    if !dev.is_top_level()
+        && let Some(pt) = &dev.pttype
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{} holds a partition table ({}) besides its filesystem. Linux ignores it, but a \
+                 boot loader may follow it to a filesystem that file mode never sees. Normal \
+                 installers do not create this: treat it as tampering unless you know why it is \
+                 there, and do not enroll this filesystem again to get past it. A raw target on \
+                 this partition measures every byte",
+                dev.path.display(),
+                crate::util::sanitize(pt)
+            ),
+        ));
+    }
     let fstype = dev.fstype.as_deref().ok_or_else(|| {
         Error::new(
             ErrorKind::Unsupported,

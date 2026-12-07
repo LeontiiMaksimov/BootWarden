@@ -83,11 +83,12 @@ adversarial review of version 0.2; the first one was reproduced.
    Tricks of the same kind are likely possible elsewhere and were not
    tried: the second FAT copy, reserved sectors and boot sector of the
    ESP, if a firmware's FAT driver uses them; filesystem journals that a
-   boot loader honours but the measurement does not replay; partition
-   tables nested inside a partition (GRUB can read them, Linux ignores
-   them), combined with a filesystem copy that `search --fs-uuid` finds
-   first. (A btrfs default subvolume pointing at a clean snapshot was such
-   a gap; it is closed: btrfs is measured from its top level.)
+   boot loader honours but the measurement does not replay. Two such
+   gaps are closed: a btrfs default subvolume pointing at a clean snapshot
+   (btrfs is measured from its top level), and a partition table planted
+   in the unused boot sector of a measured filesystem, which GRUB can
+   follow to a copy of `/boot` that Linux never shows (file mode now
+   refuses such a filesystem as an error).
 
    **What closes it:** raw mode for that partition. Raw mode measures every
    byte, so there is nothing left for two readers to disagree about. It

@@ -223,6 +223,12 @@ procedure:
 
 1. Refuse if the filesystem is currently mounted read-write anywhere
    visible. (If it is mounted read-only elsewhere, continue with a note.)
+   Refuse, too, if the device also carries a partition table: if the
+   direct probe reported one for a partition, or if its first sector
+   reads as an MBR a boot loader would accept (signature, valid boot
+   flags, an entry in use). Linux ignores a partition table inside a
+   partition; GRUB looks for them and could find a filesystem there that
+   file mode never sees.
 2. Start a short-lived thread for the measurement and move it into a
    private mount namespace (`unshare(CLONE_NEWNS)`, then make `/`
    recursively private), so the mount is invisible to other processes and
