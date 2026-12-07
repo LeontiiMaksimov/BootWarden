@@ -6,14 +6,14 @@ use crate::layout::{self, RawPlan};
 use crate::manifest::{WalkOptions, walk_tree};
 use crate::model::{Measurement, Target, TargetKind};
 use crate::raw::{self, RawMeasurement};
-use crate::system::System;
+use crate::system::{Listing, System};
 use std::sync::atomic::AtomicBool;
 
 /// Everything a measurement needs.
 pub struct MeasureCtx<'a> {
     pub sys: &'a dyn System,
-    pub devices: &'a [BlockDevice],
-    pub mounts: &'a [MountEntry],
+    /// The devices and mounts the target was resolved in.
+    pub listing: &'a Listing,
     /// Called with (bytes done, bytes total).
     pub progress: &'a (dyn Fn(u64, u64) + Sync),
     pub cancel: &'a AtomicBool,
@@ -81,7 +81,7 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
     })?;
 
     let mut warnings = Vec::new();
-    let existing = device::mounts_of(dev, ctx.mounts);
+    let existing = device::mounts_of(dev, &ctx.listing.mounts);
     let writable: Vec<&MountEntry> = existing
         .iter()
         .copied()
@@ -273,7 +273,7 @@ pub fn resolve_target<'a>(
 
 /// Measure a target the same way its baseline was measured.
 pub fn measure_for_verify(ctx: &MeasureCtx<'_>, target: &Target) -> Result<VerifyMeasurement> {
-    let dev = resolve_target(ctx.devices, target)?;
+    let dev = resolve_target(&ctx.listing.devices, target)?;
     match (&target.baseline, dev) {
         (Measurement::Files { .. }, Some(dev)) => {
             measure_files(ctx, dev).map(VerifyMeasurement::Measured)

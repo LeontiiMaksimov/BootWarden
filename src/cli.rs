@@ -6,7 +6,7 @@ use crate::model::{Target, TargetKind};
 use crate::ops;
 use crate::password::{self, PasswordSource};
 use crate::store::{self, KdfParams, Session, StoreState};
-use crate::system::System;
+use crate::system::{Listing, System};
 use crate::util::{err, fmt_time, fmt_time_opt, hex, human_size, out, sanitize};
 use crate::verify::{
     self, EXIT_ERROR, EXIT_INTERRUPTED, EXIT_MATCH, EXIT_STORE, EXIT_USAGE, Report, TargetReport,
@@ -364,19 +364,11 @@ fn print_freshness(session: &Session) {
 
 fn progress_printer(label: String) -> impl Fn(u64, u64) + Sync {
     let tty = std::io::stderr().is_terminal();
-    let last = std::sync::Mutex::new(std::time::Instant::now());
+    let throttle = crate::util::Throttle::new();
     move |done, total| {
-        if !tty {
+        if !tty || !throttle.ready(done, total) {
             return;
         }
-        let mut last = match last.lock() {
-            Ok(l) => l,
-            Err(_) => return,
-        };
-        if done < total && last.elapsed().as_millis() < 100 {
-            return;
-        }
-        *last = std::time::Instant::now();
         let mut err = std::io::stderr().lock();
         let _ = write!(
             err,
@@ -519,7 +511,7 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
 fn enroll_one(
     ctx: &Context,
     session: &mut Session,
-    listing: &ops::Listing,
+    listing: &Listing,
     dev: Option<&BlockDevice>,
     kind: TargetKind,
     name: Option<&str>,
@@ -547,7 +539,7 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
             "--recommended cannot be combined with --name or --kind",
         ));
     }
-    let listing = ops::Listing::take(ctx.sys.as_ref())?;
+    let listing = Listing::take(ctx.sys.as_ref())?;
     let name = args.name.as_deref();
     // What to enroll: (device, kind, name).
     let picks: Vec<(Option<&BlockDevice>, TargetKind, Option<&str>)> = if args.efivars {
@@ -783,13 +775,14 @@ fn cmd_diff(ctx: &Context, target: &str) -> Result<i32> {
     ctx.require_root()?;
     let session = ctx.open()?;
     let t = session.data.require(target)?;
+    let progress = progress_printer(target.to_owned());
     let report = verify::verify_targets(
         ctx.sys.as_ref(),
         &[t],
         session.data.targets.len(),
         &|e| {
-            if let VerifyEvent::Progress(_, d, tot) = e {
-                progress_printer(target.to_owned())(d, tot);
+            if let VerifyEvent::Progress(_, done, total) = e {
+                progress(done, total);
             }
         },
         &ctx.cancel,

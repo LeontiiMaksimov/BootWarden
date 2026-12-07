@@ -8,9 +8,9 @@
 use crate::device::BlockDevice;
 use crate::error::{Error, ErrorKind, Result};
 use crate::model::{StoreData, Target};
-use crate::ops::{AcceptCandidate, Candidate, Listing, Prepared, prepare_enroll};
+use crate::ops::{AcceptCandidate, Candidate, Prepared, prepare_enroll};
 use crate::store::{self, KdfParams, Session};
-use crate::system::System;
+use crate::system::{Listing, System};
 use crate::util::sanitize;
 use crate::verify::{Headline, Level, Report, TargetReport, VerifyEvent};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -945,26 +945,16 @@ pub fn run_job(
         ))),
         Job::Verify { targets, enrolled } => {
             let refs: Vec<&Target> = targets.iter().collect();
-            // Progress messages are throttled so the channel is not flooded.
-            let last = std::sync::Mutex::new(std::time::Instant::now());
-            let tx2 = std::sync::Mutex::new(tx.clone());
-            let on_event = |e: VerifyEvent<'_>| {
-                let Ok(tx) = tx2.lock() else { return };
-                match e {
-                    VerifyEvent::Started(i) => {
-                        let _ = tx.send(WorkerMsg::TargetStarted(i));
+            let throttle = crate::util::Throttle::new();
+            let on_event = |e: VerifyEvent<'_>| match e {
+                VerifyEvent::Started(i) => send(WorkerMsg::TargetStarted(i)),
+                VerifyEvent::Progress(i, done, total) => {
+                    if throttle.ready(done, total) {
+                        send(WorkerMsg::Progress(i, done, total));
                     }
-                    VerifyEvent::Progress(i, done, total) => {
-                        if let Ok(mut l) = last.lock()
-                            && (done >= total || l.elapsed().as_millis() >= 100)
-                        {
-                            *l = std::time::Instant::now();
-                            let _ = tx.send(WorkerMsg::Progress(i, done, total));
-                        }
-                    }
-                    VerifyEvent::Finished(_, report) => {
-                        let _ = tx.send(WorkerMsg::TargetFinished(report.clone()));
-                    }
+                }
+                VerifyEvent::Finished(_, report) => {
+                    send(WorkerMsg::TargetFinished(report.clone()));
                 }
             };
             let report = crate::verify::verify_targets(sys, &refs, enrolled, &on_event, cancel);

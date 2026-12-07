@@ -8,46 +8,18 @@
 //! reviewed is what gets stored.
 
 use crate::device::{
-    self, BlockDevice, Locator, MountEntry, PARTTYPE_BIOS_BOOT, PARTTYPE_ESP, PARTTYPE_XBOOTLDR,
+    self, BlockDevice, Locator, PARTTYPE_BIOS_BOOT, PARTTYPE_ESP, PARTTYPE_XBOOTLDR,
     SUPPORTED_FILESYSTEMS,
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::measure::{MeasureCtx, measure_fresh, resolve_target};
 use crate::model::{Measurement, StoreData, Target, TargetKind};
-use crate::system::System;
+use crate::system::{Listing, System};
 use crate::verify::{Diff, compare, disk_in_use_reasons};
 use std::sync::atomic::AtomicBool;
 
 /// Filesystems up to this size are suggested as "probably /boot".
 const SMALL_FS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// The machine's block devices and mount table, read once per operation.
-///
-/// Every device is probed when it is listed (one `blkid` per device), so an
-/// operation that covers several targets lists once and looks its devices
-/// up here. Identity is re-checked where it matters, right before reading:
-/// the device number of every opened node and of every mount is compared
-/// with the listing.
-pub struct Listing {
-    pub devices: Vec<BlockDevice>,
-    pub mounts: Vec<MountEntry>,
-}
-
-impl Listing {
-    /// List devices and mounts now.
-    pub fn take(sys: &dyn System) -> Result<Self> {
-        Ok(Self {
-            devices: sys.list_devices()?,
-            mounts: sys.mounts()?,
-        })
-    }
-
-    /// Find a device from a user-supplied specification
-    /// (see [`device::find_by_spec`]).
-    pub fn find(&self, spec: &str) -> Result<&BlockDevice> {
-        device::find_by_spec(&self.devices, spec)
-    }
-}
 
 /// Something that could be enrolled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,8 +353,7 @@ pub fn prepare_enroll(
     };
     let ctx = MeasureCtx {
         sys,
-        devices,
-        mounts,
+        listing,
         progress,
         cancel,
     };
@@ -419,15 +390,14 @@ pub fn prepare_accept(
     progress: &(dyn Fn(u64, u64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<AcceptCandidate> {
-    let Listing { devices, mounts } = Listing::take(sys)?;
-    let dev = resolve_target(&devices, target)?;
+    let listing = Listing::take(sys)?;
+    let dev = resolve_target(&listing.devices, target)?;
     let untrusted = dev
-        .map(|d| disk_in_use_reasons(&devices, &mounts, d))
+        .map(|d| disk_in_use_reasons(&listing.devices, &listing.mounts, d))
         .unwrap_or_default();
     let ctx = MeasureCtx {
         sys,
-        devices: &devices,
-        mounts: &mounts,
+        listing: &listing,
         progress,
         cancel,
     };

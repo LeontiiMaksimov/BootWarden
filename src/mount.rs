@@ -486,8 +486,9 @@ mod tests {
         assert!(out.status.success(), "losetup failed");
         let loopdev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
         let result = std::panic::catch_unwind(|| {
-            let devs = LinuxSystem.list_devices().unwrap();
-            let dev = devs
+            let listing = crate::system::Listing::take(&LinuxSystem).unwrap();
+            let dev = listing
+                .devices
                 .iter()
                 .find(|d| d.path == Path::new(&loopdev))
                 .unwrap()
@@ -498,11 +499,9 @@ mod tests {
             // writable again afterwards.
             let ns = || fs::read_link("/proc/thread-self/ns/mnt").unwrap();
             let before = ns();
-            let mounts = LinuxSystem.mounts().unwrap();
             let ctx = crate::measure::MeasureCtx {
                 sys: &LinuxSystem,
-                devices: &devs,
-                mounts: &mounts,
+                listing: &listing,
                 progress: &|_, _| {},
                 cancel: &std::sync::atomic::AtomicBool::new(false),
             };

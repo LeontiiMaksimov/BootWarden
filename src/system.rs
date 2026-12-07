@@ -44,6 +44,34 @@ pub trait System: Send + Sync {
     fn now(&self) -> u64;
 }
 
+/// The machine's block devices and mount table, read once per operation.
+///
+/// Every device is probed when it is listed (one `blkid` per device), so an
+/// operation that covers several targets lists once and looks its devices
+/// up here. Identity is re-checked where it matters, right before reading:
+/// the device number of every opened node and of every mount is compared
+/// with the listing.
+pub struct Listing {
+    pub devices: Vec<BlockDevice>,
+    pub mounts: Vec<MountEntry>,
+}
+
+impl Listing {
+    /// List devices and mounts now.
+    pub fn take(sys: &dyn System) -> Result<Self> {
+        Ok(Self {
+            devices: sys.list_devices()?,
+            mounts: sys.mounts()?,
+        })
+    }
+
+    /// Find a device from a user-supplied specification
+    /// (see [`device::find_by_spec`]).
+    pub fn find(&self, spec: &str) -> Result<&BlockDevice> {
+        device::find_by_spec(&self.devices, spec)
+    }
+}
+
 /// The real machine.
 #[derive(Default)]
 pub struct LinuxSystem;

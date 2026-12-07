@@ -20,7 +20,7 @@ use crate::error::ErrorKind;
 use crate::measure::{MeasureCtx, VerifyMeasurement, measure_for_verify, resolve_target};
 use crate::model::{Measurement, Overall, ResultCode, Target, TargetKind, VerifyRecord};
 use crate::raw::{RawDiff, diff_raw};
-use crate::system::System;
+use crate::system::{Listing, System};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exit code: every target matched.
@@ -405,9 +405,7 @@ pub fn verify_targets(
     on_event: &(dyn Fn(VerifyEvent<'_>) + Sync),
     cancel: &AtomicBool,
 ) -> Report {
-    let listing = sys
-        .list_devices()
-        .and_then(|d| sys.mounts().map(|m| (d, m)));
+    let listing = Listing::take(sys);
     let mut reports = Vec::with_capacity(targets.len());
     let mut interrupted = false;
 
@@ -439,18 +437,18 @@ pub fn verify_targets(
                     kind: e.kind(),
                     message: format!("cannot list devices: {e}"),
                 },
-                Ok((devices, mounts)) => {
-                    if let Ok(Some(dev)) = resolve_target(devices, target) {
+                Ok(listing) => {
+                    if let Ok(Some(dev)) = resolve_target(&listing.devices, target) {
                         report.device = Some(dev.path.display().to_string());
-                        report.untrusted = disk_in_use_reasons(devices, mounts, dev);
+                        report.untrusted =
+                            disk_in_use_reasons(&listing.devices, &listing.mounts, dev);
                     }
                     let progress = |done: u64, total: u64| {
                         on_event(VerifyEvent::Progress(idx, done, total));
                     };
                     let ctx = MeasureCtx {
                         sys,
-                        devices,
-                        mounts,
+                        listing,
                         progress: &progress,
                         cancel,
                     };

@@ -143,6 +143,36 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     Ok(out)
 }
 
+/// Rate limit for progress updates: at most one every 100 ms, plus the
+/// final one. Measuring calls its progress callback for every chunk read.
+pub struct Throttle(std::sync::Mutex<std::time::Instant>);
+
+impl Throttle {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+    pub fn new() -> Self {
+        Self(std::sync::Mutex::new(std::time::Instant::now()))
+    }
+
+    /// True if the update for `done` of `total` bytes should be passed on.
+    pub fn ready(&self, done: u64, total: u64) -> bool {
+        let Ok(mut last) = self.0.lock() else {
+            return false;
+        };
+        if done < total && last.elapsed() < Self::INTERVAL {
+            return false;
+        }
+        *last = std::time::Instant::now();
+        true
+    }
+}
+
+impl Default for Throttle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Set when a line could not be written to standard output.
 static STDOUT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -240,6 +270,16 @@ mod tests {
         assert_eq!(human_size(1024), "1.0 KiB");
         assert_eq!(human_size(1_572_864), "1.5 MiB");
         assert_eq!(human_size(u64::MAX), "16777216.0 TiB");
+    }
+
+    #[test]
+    fn throttle_passes_the_final_update_and_limits_the_rest() {
+        let t = Throttle::new();
+        assert!(!t.ready(1, 10));
+        assert!(t.ready(10, 10));
+        assert!(!t.ready(2, 10));
+        std::thread::sleep(Throttle::INTERVAL);
+        assert!(t.ready(3, 10));
     }
 
     #[test]
