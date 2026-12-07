@@ -94,6 +94,11 @@ Fixes from a review that attacked the tool as an evil maid would:
 - The `efivars` target also measures boot, driver and system preparation
   entries whose number is written in lower-case hex (`Boot000a`), which
   firmware accepts; they were ignored before.
+- `devices` and `enroll --recommended` say what the recommended targets
+  leave out: unencrypted LVM physical volumes and software RAID members
+  (a `/boot` inside them is not covered) and filesystems larger than
+  4 GiB that might be `/boot`. Before, such a `/boot` was silently not
+  enrolled.
 
 ### Added
 

@@ -530,7 +530,9 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
     // Why disks that have something to enroll get no recommendation.
     let mut recommended_disks: Vec<&BlockDevice> = Vec::new();
     let mut excluded = Vec::new();
+    let mut uncovered = Vec::new();
     for top in devices.iter().filter(|d| d.is_top_level()) {
+        uncovered.extend(ops::uncovered_notes(devices, top));
         let subtree = device::subtree_of(devices, top);
         let on_disk: Vec<&ops::Candidate> = cands
             .iter()
@@ -552,6 +554,13 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
         out!("Nothing is recommended on these disks:");
         for why in excluded {
             out!("  {why}.");
+        }
+    }
+    if !uncovered.is_empty() {
+        out!();
+        out!("Not covered by the recommended targets:");
+        for n in uncovered {
+            out!("  {n}.");
         }
     }
     out!();
@@ -681,6 +690,9 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
                     disk.path.display()
                 ),
             ));
+        }
+        for n in ops::uncovered_notes(&listing.devices, disk) {
+            out!("note: {n}.");
         }
         picks
     } else if let Some(spec) = &args.device {

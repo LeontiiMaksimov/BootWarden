@@ -245,6 +245,62 @@ pub fn candidates(
     out
 }
 
+/// What on the whole disk `top` the recommended targets leave out, and
+/// could hold boot material: unencrypted LVM physical volumes and software
+/// RAID members (BootWarden cannot measure inside them), and filesystems
+/// too large to be taken for `/boot`. One sentence each, safe to print.
+pub fn uncovered_notes(devices: &[BlockDevice], top: &BlockDevice) -> Vec<String> {
+    let encrypted = |d: &BlockDevice| {
+        let mut stack = vec![d];
+        let mut seen = 0usize;
+        while let Some(x) = stack.pop() {
+            seen += 1;
+            if x.dev_type == "crypt" || seen > 4096 {
+                return true;
+            }
+            stack.extend(
+                x.parents
+                    .iter()
+                    .filter_map(|p| devices.iter().find(|y| &y.kname == p)),
+            );
+        }
+        false
+    };
+    let mut out = Vec::new();
+    for d in device::subtree_of(devices, top) {
+        if d.kname == top.kname && top.pttype.is_some() {
+            continue;
+        }
+        let fs = d.fstype.as_deref();
+        if matches!(fs, Some("LVM2_member" | "linux_raid_member")) && !encrypted(d) {
+            out.push(format!(
+                "{} is an unencrypted {} member. BootWarden cannot measure what is inside it: \
+                 if /boot or other boot material lives there, it is NOT covered",
+                d.path.display(),
+                if fs == Some("LVM2_member") {
+                    "LVM"
+                } else {
+                    "software RAID"
+                }
+            ));
+        } else if d.dev_type == "part"
+            && d.size > SMALL_FS_BYTES
+            && fs.is_some_and(|f| SUPPORTED_FILESYSTEMS.contains(&f))
+            && d.parttype.as_deref() != Some(PARTTYPE_ESP)
+            && d.parttype.as_deref() != Some(PARTTYPE_XBOOTLDR)
+        {
+            out.push(format!(
+                "{} ({}) is too large to be taken for /boot and is not enrolled by --recommended. \
+                 If it is /boot, enroll it by name: `bootwarden enroll {}`",
+                d.path.display(),
+                crate::util::human_size(d.size),
+                d.path.display()
+            ));
+        }
+    }
+    out
+}
+
 /// A measured, not yet stored enrollment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepared {
@@ -620,6 +676,40 @@ mod tests {
                 .contains("live USB")
         );
         assert!(not_recommended_because(&devs, &[], sda).is_none());
+    }
+
+    #[test]
+    fn uncovered_boot_material_is_named() {
+        let mut devs = parse_lsblk_json(SAMPLE).unwrap();
+        let sda = devs.iter().find(|d| d.kname == "sda").unwrap().clone();
+        // The large data filesystem could be a big /boot.
+        let notes = uncovered_notes(&devs, &sda);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("/dev/sda5") && notes[0].contains("enroll /dev/sda5"));
+        // An unencrypted LVM physical volume: what is inside is not covered.
+        devs.iter_mut().find(|d| d.kname == "sda6").unwrap().fstype = Some("LVM2_member".into());
+        let notes = uncovered_notes(&devs, &sda);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("/dev/sda6") && n.contains("NOT covered")),
+            "{notes:?}"
+        );
+        // LVM inside LUKS (Qubes) is encrypted: nothing to say about it.
+        devs.iter_mut().find(|d| d.kname == "dm-0").unwrap().fstype = Some("LVM2_member".into());
+        assert!(
+            !uncovered_notes(&devs, &sda)
+                .iter()
+                .any(|n| n.contains("dm-0"))
+        );
+        assert!(
+            !uncovered_notes(&devs, &sda)
+                .iter()
+                .any(|n| n.contains("mapper/root"))
+        );
+        // A disk with nothing unusual.
+        let sdb = devs.iter().find(|d| d.kname == "sdb").unwrap().clone();
+        assert!(uncovered_notes(&devs, &sdb).is_empty());
     }
 
     #[test]

@@ -87,7 +87,9 @@ Read this before you rely on a `MATCH`.
 - **Not supported:** boot material on software RAID or LVM; the boot
   records of extended and logical MBR partitions (added or moved logical
   partitions are not noticed); `disk-head` on a disk without a partition
-  table.
+  table. `devices` and `enroll --recommended` name unencrypted LVM and
+  RAID members, and filesystems too large to be taken for `/boot`, as not
+  covered.
 - **Mounting has a cost.** File mode lets the kernel parse a filesystem an
   attacker may have crafted. See the threat model.
 - **Rollback of the store** (an attacker puts back an older copy) is
