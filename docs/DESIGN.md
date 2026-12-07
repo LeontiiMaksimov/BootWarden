@@ -258,8 +258,9 @@ procedure:
 8. Unmount (with retries, and a lazy detach as last resort), remove the
    directories, and restore the block device's read-write flag if step 4
    changed it. This runs on every path, including errors and
-   interruption, through a guard object. If cleanup is incomplete, a note
-   is attached to the result.
+   interruption, through a guard object. `blockdev` runs in a process
+   group of its own, so a Ctrl-C typed during cleanup does not reach it.
+   If cleanup is incomplete, a note is attached to the result.
 
 If the process is killed outright (`SIGKILL`, power loss) between steps 4
 and 8, the kernel removes the mount with the namespace, but the device
