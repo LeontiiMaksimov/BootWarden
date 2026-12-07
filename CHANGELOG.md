@@ -207,9 +207,34 @@ Fixes from a review that attacked the tool as an evil maid would:
   instead of AES-CBC.
 - The duplicate `main.rs` in the repository root was removed.
 
+### Validation (QEMU VM)
+
+Booted the static musl binary in a QEMU VM with UEFI firmware (OVMF) and an
+emulated NVMe/SATA/virtio disk (optional harness in `tests/vm`), exercising
+paths the unit and CLI tests cannot: a real vfat EFI system partition, real
+UEFI variables (efivarfs), real disk naming and WWN/serial reporting, and
+the whole first-boot and tampering flow.
+
+- **Fixed: disk identity depended on udev.** lsblk reads the WWN (and SATA
+  and USB serial numbers) from the udev database, and reads sysfs serials
+  with trailing padding. A store enrolled on a live system without udev
+  then failed to match where udev ran, and the reverse stayed an error with
+  misleading "different disk" wording. Hardware identifiers are now trimmed
+  and compared trimmed; a recorded identifier that cannot be confirmed still
+  fails closed but now says the disk is probably right with its WWN not yet
+  reported. (`device.rs`.)
+- Confirmed the ext4/GRUB directory differential against GRUB's own driver
+  (`grub-fstest`), not only `debugfs`; recorded why a self-contained
+  detector would be a redesign and left raw mode as the remedy.
+- Measured raw-mode stability: ext4 and vfat are byte-identical across
+  clean read-only mount cycles.
+- vfat and xfs mounted read-only for real; LUKS2 on the VM disk; efivars
+  noise characterised (quiet across plain reboots in OVMF).
+
 ### Not done
 
-- Not tested on real hardware. See the limitations in the README.
+- Not tested on real physical hardware or non-OVMF firmware, and the TUI
+  was not driven on a VM console. See the limitations in the README.
 
 ## 0.1.0
 
