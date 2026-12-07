@@ -46,9 +46,16 @@ pub fn strict_summary(names: &[String]) -> [String; 2] {
                 "these boot filesystems"
             }
         ),
-        "They stay MATCH only if the installed system mounts /boot and the ESP read-only (ro in \
-         /etc/fstab; remount read-write only to update). README: \"Harden the installed system\"."
-            .to_owned(),
+        format!(
+            "{} MATCH only if the installed system mounts /boot and the ESP read-only (ro in \
+             /etc/fstab; remount read-write only to update). README: \"Harden the installed \
+             system\".",
+            if names.len() == 1 {
+                "It stays"
+            } else {
+                "They stay"
+            }
+        ),
     ]
 }
 

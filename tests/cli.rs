@@ -1328,11 +1328,15 @@ fn raw_change_under_matching_files_is_a_mismatch_that_says_so() {
     );
     assert!(
         r.stdout
-            .contains("Only raw bytes differ: the files on the same filesystem match (boot)"),
+            .contains("Only raw bytes differ: the files of the same filesystem match (boot)"),
         "{}",
         r.stdout
     );
-    assert!(r.stdout.contains("does not") || r.stdout.contains("but not a crafted filesystem"));
+    assert!(
+        r.stdout.contains("does not rule out a crafted filesystem"),
+        "{}",
+        r.stdout
+    );
     assert!(
         r.stdout.contains("bootwarden accept boot-raw"),
         "{}",
