@@ -514,7 +514,11 @@ fn enrollment_reports_failures_and_marks_enrolled_rows() {
     };
     let enrolled: Vec<&EnrollRow> = rows.iter().filter(|r| r.already_enrolled).collect();
     assert_eq!(enrolled.len(), 3);
-    assert!(enrolled.iter().any(|r| r.kind == TargetKind::DiskHead));
+    assert!(
+        enrolled
+            .iter()
+            .any(|r| r.candidate.kind == TargetKind::DiskHead)
+    );
     r.press(ch('r'));
     let Mode::Enroll { rows, checked, .. } = &r.app.mode else {
         panic!()

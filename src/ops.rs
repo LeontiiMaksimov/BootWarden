@@ -13,13 +13,41 @@ use crate::device::{
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::measure::{MeasureCtx, measure_fresh, resolve_target};
-use crate::model::{Measurement, Target, TargetKind};
+use crate::model::{Measurement, StoreData, Target, TargetKind};
 use crate::system::System;
 use crate::verify::{Diff, compare, disk_in_use_reasons};
 use std::sync::atomic::AtomicBool;
 
 /// Filesystems up to this size are suggested as "probably /boot".
 const SMALL_FS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The machine's block devices and mount table, read once per operation.
+///
+/// Every device is probed when it is listed (one `blkid` per device), so an
+/// operation that covers several targets lists once and looks its devices
+/// up here. Identity is re-checked where it matters, right before reading:
+/// the device number of every opened node and of every mount is compared
+/// with the listing.
+pub struct Listing {
+    pub devices: Vec<BlockDevice>,
+    pub mounts: Vec<MountEntry>,
+}
+
+impl Listing {
+    /// List devices and mounts now.
+    pub fn take(sys: &dyn System) -> Result<Self> {
+        Ok(Self {
+            devices: sys.list_devices()?,
+            mounts: sys.mounts()?,
+        })
+    }
+
+    /// Find a device from a user-supplied specification
+    /// (see [`device::find_by_spec`]).
+    pub fn find(&self, spec: &str) -> Result<&BlockDevice> {
+        device::find_by_spec(&self.devices, spec)
+    }
+}
 
 /// Something that could be enrolled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +61,15 @@ pub struct Candidate {
     pub reason: String,
     /// Name proposed for the target.
     pub suggested_name: String,
+}
+
+impl Candidate {
+    /// The candidate's device in `devices`, `None` for UEFI variables or if
+    /// the device is no longer listed.
+    pub fn device<'a>(&self, devices: &'a [BlockDevice]) -> Option<&'a BlockDevice> {
+        let kname = self.kname.as_deref()?;
+        devices.iter().find(|d| d.kname == kname)
+    }
 }
 
 fn is_removable(devices: &[BlockDevice], dev: &BlockDevice) -> bool {
@@ -216,6 +253,57 @@ pub struct Prepared {
     pub untrusted: Vec<String>,
 }
 
+/// The lines that tell the user about trust problems and other notes of a
+/// measurement, in the order they should be shown.
+pub fn note_lines(warnings: &[String], untrusted: &[String]) -> Vec<String> {
+    untrusted
+        .iter()
+        .map(|u| format!("NOT TRUSTWORTHY: {u}"))
+        .chain(warnings.iter().map(|w| format!("note: {w}")))
+        .collect()
+}
+
+impl Prepared {
+    /// Store the measurement as the baseline of a new target, named `name`
+    /// or, without one, a free name derived from the suggestion. Returns
+    /// the lines that report the enrollment to the user.
+    pub fn enroll_into(
+        self,
+        data: &mut StoreData,
+        name: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<String>> {
+        let name = name.map_or_else(|| data.free_name(&self.suggested_name), str::to_owned);
+        let mut lines = vec![
+            format!(
+                "Enrolled '{name}' ({}): {}",
+                self.kind.name(),
+                crate::util::sanitize(&self.description)
+            ),
+            format!("    identified by: {}", self.locator.describe()),
+            format!("    baseline: {}", self.measurement.summary()),
+            format!(
+                "    digest:   {}",
+                crate::util::hex(&self.measurement.digest())
+            ),
+        ];
+        lines.extend(
+            note_lines(&self.warnings, &self.untrusted)
+                .into_iter()
+                .map(|l| format!("    {l}")),
+        );
+        data.enroll(
+            &name,
+            self.kind,
+            self.locator,
+            &self.description,
+            self.measurement,
+            now,
+        )?;
+        Ok(lines)
+    }
+}
+
 fn suggested_name(devices: &[BlockDevice], dev: Option<&BlockDevice>, kind: TargetKind) -> String {
     let efivars_available = dev.is_none();
     candidates(devices, efivars_available)
@@ -228,16 +316,17 @@ fn suggested_name(devices: &[BlockDevice], dev: Option<&BlockDevice>, kind: Targ
         })
 }
 
-/// Measure a device (already looked up) for enrollment as `kind`.
-pub fn prepare_enroll_on(
+/// Measure `dev` (`None` for UEFI variables), found in `listing`, for
+/// enrollment as `kind`.
+pub fn prepare_enroll(
     sys: &dyn System,
-    devices: &[BlockDevice],
-    mounts: &[MountEntry],
+    listing: &Listing,
     dev: Option<&BlockDevice>,
     kind: TargetKind,
     progress: &(dyn Fn(u64, u64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Prepared> {
+    let (devices, mounts) = (&listing.devices, &listing.mounts);
     let mut warnings = Vec::new();
     let mut untrusted = Vec::new();
     let (locator, description) = match (kind, dev) {
@@ -310,23 +399,6 @@ pub fn prepare_enroll_on(
     })
 }
 
-/// Look up a device by user specification and measure it for enrollment.
-pub fn prepare_enroll(
-    sys: &dyn System,
-    spec: Option<&str>,
-    kind: TargetKind,
-    progress: &(dyn Fn(u64, u64) + Sync),
-    cancel: &AtomicBool,
-) -> Result<Prepared> {
-    let devices = sys.list_devices()?;
-    let mounts = sys.mounts()?;
-    let dev = match spec {
-        Some(s) => Some(device::find_by_spec(&devices, s)?),
-        None => None,
-    };
-    prepare_enroll_on(sys, &devices, &mounts, dev, kind, progress, cancel)
-}
-
 /// A measured, not yet stored replacement baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptCandidate {
@@ -347,8 +419,7 @@ pub fn prepare_accept(
     progress: &(dyn Fn(u64, u64) + Sync),
     cancel: &AtomicBool,
 ) -> Result<AcceptCandidate> {
-    let devices = sys.list_devices()?;
-    let mounts = sys.mounts()?;
+    let Listing { devices, mounts } = Listing::take(sys)?;
     let dev = resolve_target(&devices, target)?;
     let untrusted = dev
         .map(|d| disk_in_use_reasons(&devices, &mounts, d))
@@ -368,6 +439,25 @@ pub fn prepare_accept(
         warnings: measured.warnings,
         untrusted,
     })
+}
+
+/// List the machine and measure the device named by `spec` (test helper).
+#[cfg(test)]
+pub(crate) fn prepare_enroll_spec(
+    sys: &dyn System,
+    spec: Option<&str>,
+    kind: TargetKind,
+) -> Result<Prepared> {
+    let listing = Listing::take(sys)?;
+    let dev = spec.map(|s| listing.find(s)).transpose()?;
+    prepare_enroll(
+        sys,
+        &listing,
+        dev,
+        kind,
+        &|_, _| {},
+        &AtomicBool::new(false),
+    )
 }
 
 #[cfg(test)]
@@ -523,29 +613,27 @@ mod tests {
     fn enroll_checks_kind_against_device() {
         let tmp = TempDir::new("ops-kind");
         let (sys, _) = fake_disk(&tmp);
-        let c = AtomicBool::new(false);
-        let np = |_: u64, _: u64| {};
         // Disk-level kinds need a whole disk.
-        let e = prepare_enroll(&sys, Some("sda1"), TargetKind::DiskHead, &np, &c).unwrap_err();
+        let e = prepare_enroll_spec(&sys, Some("sda1"), TargetKind::DiskHead).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Usage);
         // File mode needs a supported filesystem.
-        let e = prepare_enroll(&sys, Some("sda1"), TargetKind::Files, &np, &c).unwrap_err();
+        let e = prepare_enroll_spec(&sys, Some("sda1"), TargetKind::Files).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Unsupported);
         // LUKS header on something that is not LUKS.
-        assert!(prepare_enroll(&sys, Some("sda"), TargetKind::LuksHeader, &np, &c).is_err());
+        assert!(prepare_enroll_spec(&sys, Some("sda"), TargetKind::LuksHeader).is_err());
         // efivars takes no device and needs UEFI.
-        assert!(prepare_enroll(&sys, Some("sda"), TargetKind::EfiVars, &np, &c).is_err());
-        assert!(prepare_enroll(&sys, None, TargetKind::EfiVars, &np, &c).is_err());
-        assert!(prepare_enroll(&sys, None, TargetKind::Raw, &np, &c).is_err());
-        assert!(prepare_enroll(&sys, Some("nope"), TargetKind::Raw, &np, &c).is_err());
+        assert!(prepare_enroll_spec(&sys, Some("sda"), TargetKind::EfiVars).is_err());
+        assert!(prepare_enroll_spec(&sys, None, TargetKind::EfiVars).is_err());
+        assert!(prepare_enroll_spec(&sys, None, TargetKind::Raw).is_err());
+        assert!(prepare_enroll_spec(&sys, Some("nope"), TargetKind::Raw).is_err());
         // The valid ones work.
-        let p = prepare_enroll(&sys, Some("sda1"), TargetKind::LuksHeader, &np, &c).unwrap();
+        let p = prepare_enroll_spec(&sys, Some("sda1"), TargetKind::LuksHeader).unwrap();
         let Measurement::Raw(r) = &p.measurement else {
             panic!()
         };
         assert_eq!(r.length, 1 << 20);
         assert_eq!(p.suggested_name, "sda1-luks-header");
-        let p = prepare_enroll(&sys, Some("sda"), TargetKind::DiskHead, &np, &c).unwrap();
+        let p = prepare_enroll_spec(&sys, Some("sda"), TargetKind::DiskHead).unwrap();
         assert!(p.locator.whole_disk);
         assert!(p.warnings.is_empty());
     }
@@ -556,11 +644,9 @@ mod tests {
         let (sys, disk) = fake_disk(&tmp);
         let c = AtomicBool::new(false);
         let np = |_: u64, _: u64| {};
-        let p = prepare_enroll(&sys, Some("sda"), TargetKind::DiskHead, &np, &c).unwrap();
+        let p = prepare_enroll_spec(&sys, Some("sda"), TargetKind::DiskHead).unwrap();
         let mut store = StoreData::new(0);
-        store
-            .enroll("head", p.kind, p.locator, &p.description, p.measurement, 1)
-            .unwrap();
+        p.enroll_into(&mut store, Some("head"), 1).unwrap();
 
         // Nothing changed: the candidate equals the baseline.
         let cand = prepare_accept(&sys, store.find("head").unwrap(), &np, &c).unwrap();
@@ -589,11 +675,9 @@ mod tests {
         let (sys, disk) = fake_disk(&tmp);
         let c = AtomicBool::new(false);
         let np = |_: u64, _: u64| {};
-        let p = prepare_enroll(&sys, Some("sda"), TargetKind::DiskHead, &np, &c).unwrap();
+        let p = prepare_enroll_spec(&sys, Some("sda"), TargetKind::DiskHead).unwrap();
         let mut store = StoreData::new(0);
-        store
-            .enroll("head", p.kind, p.locator, &p.description, p.measurement, 1)
-            .unwrap();
+        p.enroll_into(&mut store, Some("head"), 1).unwrap();
         fs::remove_file(&disk).unwrap();
         assert!(prepare_accept(&sys, store.find("head").unwrap(), &np, &c).is_err());
         sys.devices.lock().unwrap().clear();

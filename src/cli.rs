@@ -392,11 +392,8 @@ fn progress_printer(label: String) -> impl Fn(u64, u64) + Sync {
 }
 
 fn print_notes(warnings: &[String], untrusted: &[String]) {
-    for u in untrusted {
-        out!("    NOT TRUSTWORTHY: {u}");
-    }
-    for w in warnings {
-        out!("    note: {w}");
+    for line in ops::note_lines(warnings, untrusted) {
+        out!("    {line}");
     }
 }
 
@@ -492,11 +489,7 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
         out!("  nothing found");
     }
     for c in &cands {
-        let dev = c
-            .kname
-            .as_ref()
-            .and_then(|k| devices.iter().find(|d| &d.kname == k));
-        let path = dev.map_or_else(
+        let path = c.device(&devices).map_or_else(
             || "(this machine)".to_owned(),
             |d| d.path.display().to_string(),
         );
@@ -526,72 +519,58 @@ fn cmd_devices(ctx: &Context) -> Result<i32> {
 fn enroll_one(
     ctx: &Context,
     session: &mut Session,
-    spec: Option<&str>,
+    listing: &ops::Listing,
+    dev: Option<&BlockDevice>,
     kind: TargetKind,
     name: Option<&str>,
 ) -> Result<()> {
-    let label = spec.unwrap_or("UEFI variables").to_owned();
-    let progress = progress_printer(label);
-    let p = ops::prepare_enroll(ctx.sys.as_ref(), spec, kind, &progress, &ctx.cancel)?;
-    let name = match name {
-        Some(n) => n.to_owned(),
-        None => session.data.free_name(&p.suggested_name),
-    };
-    let digest = hex(&p.measurement.digest());
-    let summary = p.measurement.summary();
-    session.data.enroll(
-        &name,
-        p.kind,
-        p.locator.clone(),
-        &p.description,
-        p.measurement,
-        ctx.sys.now(),
-    )?;
-    out!(
-        "Enrolled '{name}' ({}): {}",
-        p.kind.name(),
-        sanitize(&p.description)
+    let label = dev.map_or_else(
+        || "UEFI variables".to_owned(),
+        |d| d.path.display().to_string(),
     );
-    out!("    identified by: {}", p.locator.describe());
-    out!("    baseline: {summary}");
-    out!("    digest:   {digest}");
-    print_notes(&p.warnings, &p.untrusted);
+    let progress = progress_printer(label);
+    let prepared =
+        ops::prepare_enroll(ctx.sys.as_ref(), listing, dev, kind, &progress, &ctx.cancel)?;
+    for line in prepared.enroll_into(&mut session.data, name, ctx.sys.now())? {
+        out!("{line}");
+    }
     Ok(())
 }
 
 fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
     ctx.require_root()?;
     let mut session = ctx.open()?;
-    if args.efivars {
-        enroll_one(
-            ctx,
-            &mut session,
-            None,
-            TargetKind::EfiVars,
-            args.name.as_deref(),
-        )?;
+    let recommended = args.recommended.is_some();
+    if recommended && (args.name.is_some() || args.kind != KindArg::Auto) {
+        return Err(Error::new(
+            ErrorKind::Usage,
+            "--recommended cannot be combined with --name or --kind",
+        ));
+    }
+    let listing = ops::Listing::take(ctx.sys.as_ref())?;
+    let name = args.name.as_deref();
+    // What to enroll: (device, kind, name).
+    let picks: Vec<(Option<&BlockDevice>, TargetKind, Option<&str>)> = if args.efivars {
+        vec![(None, TargetKind::EfiVars, name)]
     } else if let Some(disk_spec) = &args.recommended {
-        if args.name.is_some() || args.kind != KindArg::Auto {
-            return Err(Error::new(
-                ErrorKind::Usage,
-                "--recommended cannot be combined with --name or --kind",
-            ));
-        }
-        let devices = ctx.sys.list_devices()?;
-        let disk = device::find_by_spec(&devices, disk_spec)?;
+        let disk = listing.find(disk_spec)?;
         if !disk.is_top_level() {
             return Err(Error::new(
                 ErrorKind::Usage,
                 format!("{} is not a whole disk", disk.path.display()),
             ));
         }
-        let subtree: Vec<&str> = device::subtree_of(&devices, disk)
-            .iter()
-            .map(|d| d.kname.as_str())
-            .collect();
-        let picks: Vec<ops::Candidate> = ops::candidates(&devices, false)
+        let subtree = device::subtree_of(&listing.devices, disk);
+        let picks: Vec<_> = ops::candidates(&listing.devices, false)
             .into_iter()
-            .filter(|c| c.recommended && c.kname.as_deref().is_some_and(|k| subtree.contains(&k)))
+            .filter(|c| c.recommended)
+            .filter_map(|c| {
+                let dev = c.device(&listing.devices)?;
+                subtree
+                    .iter()
+                    .any(|d| d.kname == dev.kname)
+                    .then_some((Some(dev), c.kind, None))
+            })
             .collect();
         if picks.is_empty() {
             return Err(Error::new(
@@ -603,41 +582,39 @@ fn cmd_enroll(ctx: &Context, args: &EnrollArgs) -> Result<i32> {
                 ),
             ));
         }
-        let mut failures = 0;
-        for c in &picks {
-            let path = c
-                .kname
-                .as_ref()
-                .and_then(|k| devices.iter().find(|d| &d.kname == k))
-                .map(|d| d.path.display().to_string());
-            if let Err(e) = enroll_one(ctx, &mut session, path.as_deref(), c.kind, None) {
-                if e.kind() == ErrorKind::Interrupted {
-                    return Err(e);
-                }
+        picks
+    } else if let Some(spec) = &args.device {
+        let dev = listing.find(spec)?;
+        vec![(Some(dev), args.kind.resolve(dev)?, name)]
+    } else {
+        Vec::new()
+    };
+    let mut failures = 0;
+    for (dev, kind, name) in picks {
+        match enroll_one(ctx, &mut session, &listing, dev, kind, name) {
+            Ok(()) => {}
+            // A single target's failure is the command's failure. Of the
+            // recommended set, the others are still enrolled.
+            Err(e) if !recommended || e.kind() == ErrorKind::Interrupted => return Err(e),
+            Err(e) => {
                 failures += 1;
                 out!(
                     "FAILED to enroll {} as {}: {e}",
-                    path.as_deref().unwrap_or("?"),
-                    c.kind.name()
+                    dev.map_or_else(|| "?".to_owned(), |d| d.path.display().to_string()),
+                    kind.name()
                 );
             }
         }
-        session.save()?;
-        if failures > 0 {
-            out!("{failures} suggested target(s) could NOT be enrolled; they are not protected.");
-            return Ok(EXIT_ERROR);
-        }
-        out!("Saved. Run `bootwarden verify` now to confirm everything matches.");
-        return Ok(EXIT_MATCH);
-    } else if let Some(spec) = &args.device {
-        let devices = ctx.sys.list_devices()?;
-        let dev = device::find_by_spec(&devices, spec)?;
-        let kind = args.kind.resolve(dev)?;
-        let path = dev.path.display().to_string();
-        enroll_one(ctx, &mut session, Some(&path), kind, args.name.as_deref())?;
     }
     session.save()?;
-    out!("Saved. Run `bootwarden verify` now to confirm it matches.");
+    if failures > 0 {
+        out!("{failures} suggested target(s) could NOT be enrolled; they are not protected.");
+        return Ok(EXIT_ERROR);
+    }
+    out!(
+        "Saved. Run `bootwarden verify` now to confirm {} matches.",
+        if recommended { "everything" } else { "it" }
+    );
     Ok(EXIT_MATCH)
 }
 

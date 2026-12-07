@@ -541,10 +541,10 @@ fn draw_enroll(f: &mut Frame, app: &App, area: Rect) {
             };
             Row::new(vec![
                 Cell::from(mark),
-                Cell::from(if r.recommended { "*" } else { "" }),
-                Cell::from(r.kind.name()),
+                Cell::from(if r.candidate.recommended { "*" } else { "" }),
+                Cell::from(r.candidate.kind.name()),
                 Cell::from(sanitize(&r.device_desc)),
-                Cell::from(sanitize(&r.reason)),
+                Cell::from(sanitize(&r.candidate.reason)),
             ])
         })
         .collect();

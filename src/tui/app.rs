@@ -7,10 +7,11 @@
 
 use crate::device::BlockDevice;
 use crate::error::{Error, ErrorKind, Result};
-use crate::model::{StoreData, Target, TargetKind};
-use crate::ops::{AcceptCandidate, Candidate, Prepared};
+use crate::model::{StoreData, Target};
+use crate::ops::{AcceptCandidate, Candidate, Listing, Prepared, prepare_enroll};
 use crate::store::{self, KdfParams, Session};
 use crate::system::System;
+use crate::util::sanitize;
 use crate::verify::{Headline, Level, Report, TargetReport, VerifyEvent};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
@@ -51,12 +52,7 @@ pub enum WorkerMsg {
 /// One row of the enrollment screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrollRow {
-    /// Device path, `None` for UEFI variables.
-    pub path: Option<String>,
-    pub kind: TargetKind,
-    pub recommended: bool,
-    pub reason: String,
-    pub suggested_name: String,
+    pub candidate: Candidate,
     /// Device description for display.
     pub device_desc: String,
     pub already_enrolled: bool,
@@ -540,7 +536,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 for (c, r) in checked.iter_mut().zip(rows.iter()) {
-                    *c = r.recommended && !r.already_enrolled;
+                    *c = r.candidate.recommended && !r.already_enrolled;
                 }
                 None
             }
@@ -780,33 +776,23 @@ impl App {
                     Ok((devices, cands)) => {
                         let rows: Vec<EnrollRow> = cands
                             .into_iter()
-                            .map(|c| {
-                                let dev = c
-                                    .kname
-                                    .as_ref()
-                                    .and_then(|k| devices.iter().find(|d| &d.kname == k));
-                                let path = dev.map(|d| d.path.display().to_string());
-                                let already = self.targets().iter().any(|t| {
-                                    t.kind == c.kind
-                                        && match dev {
-                                            Some(d) => t
-                                                .locator
+                            .map(|candidate| {
+                                let dev = candidate.device(&devices);
+                                let already_enrolled = self.targets().iter().any(|t| {
+                                    t.kind == candidate.kind
+                                        && dev.is_none_or(|d| {
+                                            t.locator
                                                 .resolve(&devices)
-                                                .is_ok_and(|x| x.kname == d.kname),
-                                            None => true,
-                                        }
+                                                .is_ok_and(|x| x.kname == d.kname)
+                                        })
                                 });
                                 EnrollRow {
-                                    path,
-                                    kind: c.kind,
-                                    recommended: c.recommended,
-                                    reason: c.reason,
-                                    suggested_name: c.suggested_name,
                                     device_desc: dev.map_or_else(
                                         || "this machine".to_owned(),
                                         BlockDevice::describe,
                                     ),
-                                    already_enrolled: already,
+                                    already_enrolled,
+                                    candidate,
                                 }
                             })
                             .collect();
@@ -873,44 +859,18 @@ impl App {
         let mut lines = Vec::new();
         let (mut ok, mut failed) = (0usize, 0usize);
         for (row, result) in results {
-            let what = format!(
-                "{} as {}",
-                row.path.as_deref().unwrap_or("UEFI variables"),
-                row.kind.name()
-            );
-            let outcome: Result<(String, Prepared)> = result.and_then(|p| {
-                let name = session.data.free_name(&p.suggested_name);
-                session
-                    .data
-                    .enroll(
-                        &name,
-                        p.kind,
-                        p.locator.clone(),
-                        &p.description,
-                        p.measurement.clone(),
-                        now,
-                    )
-                    .map(|_| (name, p))
-            });
-            match outcome {
-                Ok((name, p)) => {
+            match result.and_then(|p| p.enroll_into(&mut session.data, None, now)) {
+                Ok(report) => {
                     ok += 1;
-                    lines.push(format!("ENROLLED '{name}': {what}"));
-                    lines.push(format!("    {}", p.measurement.summary()));
-                    lines.push(format!(
-                        "    digest {}",
-                        crate::util::hex(&p.measurement.digest())
-                    ));
-                    for u in &p.untrusted {
-                        lines.push(format!("    NOT TRUSTWORTHY: {u}"));
-                    }
-                    for w in &p.warnings {
-                        lines.push(format!("    note: {w}"));
-                    }
+                    lines.extend(report);
                 }
                 Err(e) => {
                     failed += 1;
-                    lines.push(format!("FAILED: {what}"));
+                    lines.push(format!(
+                        "FAILED: {} on {}",
+                        row.candidate.kind.name(),
+                        row.device_desc
+                    ));
                     lines.push(format!("    {e}"));
                 }
             }
@@ -939,6 +899,28 @@ impl App {
             scroll: 0,
         };
     }
+}
+
+/// Measure one selected candidate of the enrollment screen.
+fn prepare_row(
+    sys: &dyn System,
+    listing: &Listing,
+    candidate: &Candidate,
+    cancel: &AtomicBool,
+) -> Result<Prepared> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::new(ErrorKind::Interrupted, "cancelled"));
+    }
+    let dev = match &candidate.kname {
+        None => None,
+        Some(kname) => Some(candidate.device(&listing.devices).ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("{} is no longer present", sanitize(kname)),
+            )
+        })?),
+    };
+    prepare_enroll(sys, listing, dev, candidate.kind, &|_, _| {}, cancel)
 }
 
 /// Run one job. Called on a worker thread; `tx` carries the results back.
@@ -996,22 +978,19 @@ pub fn run_job(
             send(WorkerMsg::Candidates(result));
         }
         Job::PrepareEnroll(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let result = if cancel.load(Ordering::Relaxed) {
-                    Err(Error::new(ErrorKind::Interrupted, "cancelled"))
-                } else {
-                    crate::ops::prepare_enroll(
-                        sys,
-                        row.path.as_deref(),
-                        row.kind,
-                        &|_, _| {},
-                        cancel,
-                    )
-                };
-                out.push((row, result));
-            }
-            send(WorkerMsg::EnrollPrepared(out));
+            // One listing for all rows; each device is looked up in it.
+            let listing = Listing::take(sys);
+            let results = rows
+                .into_iter()
+                .map(|row| {
+                    let result = match &listing {
+                        Ok(listing) => prepare_row(sys, listing, &row.candidate, cancel),
+                        Err(e) => Err(Error::new(e.kind(), format!("cannot list devices: {e}"))),
+                    };
+                    (row, result)
+                })
+                .collect();
+            send(WorkerMsg::EnrollPrepared(results));
         }
         Job::PrepareAccept(target) => {
             send(WorkerMsg::AcceptPrepared(crate::ops::prepare_accept(

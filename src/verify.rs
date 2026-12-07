@@ -536,18 +536,14 @@ mod tests {
     fn rig() -> Rig {
         let m = crate::testutil::fake_machine("verify");
         let mut store = StoreData::new(100);
-        let cancel = AtomicBool::new(false);
         for (spec, kind, name) in [
             ("sda", TargetKind::DiskHead, "disk-head"),
             ("sda", TargetKind::BackupGpt, "backup-gpt"),
             ("sda1", TargetKind::Raw, "bios-boot"),
             ("sda2", TargetKind::Files, "boot"),
         ] {
-            let p =
-                ops::prepare_enroll(m.sys.as_ref(), Some(spec), kind, &|_, _| {}, &cancel).unwrap();
-            store
-                .enroll(name, p.kind, p.locator, &p.description, p.measurement, 200)
-                .unwrap();
+            let p = ops::prepare_enroll_spec(m.sys.as_ref(), Some(spec), kind).unwrap();
+            p.enroll_into(&mut store, Some(name), 200).unwrap();
         }
         Rig {
             _tmp: m.tmp,
@@ -1024,18 +1020,9 @@ mod tests {
         let sys = FakeSystem::new(vec![]);
         *sys.efivars.lock().unwrap() = Some(tmp.path().to_path_buf());
         let cancel = AtomicBool::new(false);
-        let p = ops::prepare_enroll(&sys, None, TargetKind::EfiVars, &|_, _| {}, &cancel).unwrap();
+        let p = ops::prepare_enroll_spec(&sys, None, TargetKind::EfiVars).unwrap();
         let mut store = StoreData::new(1);
-        store
-            .enroll(
-                "efivars",
-                p.kind,
-                p.locator,
-                &p.description,
-                p.measurement,
-                2,
-            )
-            .unwrap();
+        p.enroll_into(&mut store, Some("efivars"), 2).unwrap();
         let t = [store.find("efivars").unwrap()];
         let rep = verify_targets(&sys, &t, 1, &no_events, &cancel);
         assert_eq!(rep.overall, Overall::Match);
@@ -1064,8 +1051,7 @@ mod tests {
         d.pttype = Some("dos".into());
         let sys = FakeSystem::new(vec![d]);
         let cancel = AtomicBool::new(false);
-        let p = ops::prepare_enroll(&sys, Some("vda"), TargetKind::DiskHead, &|_, _| {}, &cancel)
-            .unwrap();
+        let p = ops::prepare_enroll_spec(&sys, Some("vda"), TargetKind::DiskHead).unwrap();
         assert!(
             !p.warnings.is_empty(),
             "weak identification must be pointed out"
@@ -1085,9 +1071,7 @@ mod tests {
             }
         );
         let mut store = StoreData::new(1);
-        store
-            .enroll("head", p.kind, p.locator, &p.description, p.measurement, 2)
-            .unwrap();
+        p.enroll_into(&mut store, Some("head"), 2).unwrap();
         let t = [store.find("head").unwrap()];
         assert_eq!(
             verify_targets(&sys, &t, 1, &no_events, &cancel).overall,
