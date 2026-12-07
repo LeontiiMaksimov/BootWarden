@@ -219,9 +219,13 @@ procedure:
 
 1. Refuse if the filesystem is currently mounted read-write anywhere
    visible. (If it is mounted read-only elsewhere, continue with a note.)
-2. Move the measuring thread into a private mount namespace
-   (`unshare(CLONE_NEWNS)`, then make `/` recursively private), so the
-   mount is invisible to other processes and disappears with the thread.
+2. Start a short-lived thread for the measurement and move it into a
+   private mount namespace (`unshare(CLONE_NEWNS)`, then make `/`
+   recursively private), so the mount is invisible to other processes and
+   disappears with the thread. The thread that started it stays in the
+   system's namespace, so the mount table read for later checks
+   (`/proc/self/mountinfo`, which describes the main thread) is never a
+   private snapshot.
 3. Create a directory with a random 128-bit name under `/run`, mode 0700,
    with `mkdir` (which fails if the name exists, so nothing can be
    pre-placed), check owner and mode, and create the mount point inside.

@@ -463,6 +463,29 @@ mod tests {
                 .unwrap()
                 .clone();
             assert_eq!(dev.fstype.as_deref(), Some("ext4"));
+            // A file measurement mounts in a namespace of its own thread: the
+            // calling thread stays in its namespace, and the block device is
+            // writable again afterwards.
+            let ns = || fs::read_link("/proc/thread-self/ns/mnt").unwrap();
+            let before = ns();
+            let mounts = LinuxSystem.mounts().unwrap();
+            let ctx = crate::measure::MeasureCtx {
+                sys: &LinuxSystem,
+                devices: &devs,
+                mounts: &mounts,
+                progress: &|_, _| {},
+                cancel: &std::sync::atomic::AtomicBool::new(false),
+            };
+            let m =
+                crate::measure::measure_fresh(&ctx, crate::model::TargetKind::Files, Some(&dev))
+                    .unwrap();
+            assert!(m.measurement.summary().contains("ext4"));
+            assert_eq!(ns(), before, "the calling thread changed namespace");
+            let ro = Command::new("blockdev")
+                .args(["--getro", &loopdev])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&ro.stdout).trim(), "0");
             let tree = LinuxSystem.mount_readonly(&dev, "ext4").unwrap();
             let root = tree.root().to_path_buf();
             assert!(root.join("lost+found").is_dir());

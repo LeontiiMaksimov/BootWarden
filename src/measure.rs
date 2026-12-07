@@ -107,18 +107,31 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
         ));
     }
 
-    let tree = ctx.sys.mount_readonly(dev, fstype)?;
-    warnings.extend(tree.warnings());
-    let walked = walk_tree(
-        tree.root(),
-        WalkOptions {
-            same_device: tree.same_device(),
-            ..WalkOptions::default()
-        },
-        ctx.progress,
-        ctx.cancel,
-    );
-    let closed = tree.close();
+    // Mount, walk and unmount on a short-lived thread. The private mount
+    // namespace the mount is made in belongs to the thread that creates it,
+    // so this keeps the calling thread (the main thread of the command line)
+    // in the system's namespace: later reads of the mount table see the
+    // system's current mounts rather than a private snapshot. It also ends
+    // the namespace, and any mount whose cleanup failed, with the thread.
+    let (walked, tree_warnings, closed) = std::thread::scope(|s| {
+        s.spawn(|| -> Result<_> {
+            let tree = ctx.sys.mount_readonly(dev, fstype)?;
+            let walked = walk_tree(
+                tree.root(),
+                WalkOptions {
+                    same_device: tree.same_device(),
+                    ..WalkOptions::default()
+                },
+                ctx.progress,
+                ctx.cancel,
+            );
+            let tree_warnings = tree.warnings();
+            Ok((walked, tree_warnings, tree.close()))
+        })
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })?;
+    warnings.extend(tree_warnings);
     let manifest = walked?;
     if let Err(e) = closed {
         warnings.push(format!("cleanup after measuring was incomplete: {e}"));
