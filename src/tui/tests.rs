@@ -628,6 +628,90 @@ fn failure_to_save_after_verifying_is_loud() {
     assert!(r.app.status.contains("COULD NOT BE RECORDED"));
 }
 
+/// What the store file holds, read without taking the session's lock.
+fn stored_data(path: &std::path::Path) -> crate::model::StoreData {
+    let (_, _, plain) = crate::store::unseal(b"pw", &fs::read(path).unwrap()).unwrap();
+    crate::model::StoreData::decode(&plain).unwrap()
+}
+
+#[test]
+fn an_unrecorded_match_does_not_exit_zero() {
+    let mut r = Rig::unlocked("tui-save-fail-exit");
+    r.enroll_recommended();
+    r.press(ch('v'));
+    assert_eq!(r.app.exit_code(), crate::verify::EXIT_MATCH);
+    let count = r.app.session.as_ref().unwrap().data.verify_count;
+    crate::store::FAIL_AT.with(|f| f.set(Some("before-rename")));
+    r.press(ch('v'));
+    crate::store::FAIL_AT.with(|f| f.set(None));
+    // The command line exits 3 when a match cannot be recorded; so does the
+    // interactive interface. The unsaved counter is not kept in memory.
+    assert_eq!(r.app.headline.as_ref().unwrap().level, Level::Good);
+    assert_eq!(r.app.exit_code(), crate::verify::EXIT_ERROR);
+    assert_eq!(r.app.session.as_ref().unwrap().data.verify_count, count);
+    // A later run that is recorded clears the failure.
+    r.press(ch('v'));
+    assert_eq!(r.app.exit_code(), crate::verify::EXIT_MATCH);
+    assert_eq!(stored_data(&r.store).verify_count, count + 1);
+}
+
+#[test]
+fn changes_that_could_not_be_saved_are_not_kept_in_the_session() {
+    let mut r = Rig::unlocked("tui-save-fail-revert");
+    r.enroll_recommended();
+    let store = r.store.clone();
+    let on_disk = || stored_data(&store);
+
+    // Accept: the user confirms a new baseline, but saving fails.
+    fs::write(r.m.boot.join("vmlinuz"), b"kernel v2").unwrap();
+    let old = r.baseline("boot");
+    r.app.selected = 3;
+    r.press(ch('a'));
+    assert!(matches!(r.app.mode, Mode::Confirm { .. }));
+    r.type_str("ACCEPT");
+    crate::store::FAIL_AT.with(|f| f.set(Some("before-rename")));
+    r.press(key(KeyCode::Enter));
+    crate::store::FAIL_AT.with(|f| f.set(None));
+    assert_eq!(r.app.status_level, Level::Bad);
+    assert!(r.app.status.contains("COULD NOT SAVE"));
+    // Neither the session nor a later save holds the unsaved baseline: the
+    // next verification is still a mismatch and is recorded as one.
+    assert_eq!(r.baseline("boot"), old);
+    r.press(ch('v'));
+    assert_eq!(r.app.headline.as_ref().unwrap().title, "MISMATCH");
+    assert_eq!(on_disk().find("boot").unwrap().baseline, old);
+    fs::write(r.m.boot.join("vmlinuz"), b"kernel v1").unwrap();
+
+    // Remove: same.
+    let targets = r.app.targets().len();
+    r.app.selected = 0;
+    r.press(ch('d'));
+    assert!(matches!(r.app.mode, Mode::Confirm { .. }));
+    r.type_str("REMOVE");
+    crate::store::FAIL_AT.with(|f| f.set(Some("before-rename")));
+    r.press(key(KeyCode::Enter));
+    crate::store::FAIL_AT.with(|f| f.set(None));
+    assert!(r.app.status.contains("COULD NOT SAVE"));
+    assert_eq!(r.app.targets().len(), targets);
+    assert_eq!(on_disk().targets.len(), targets);
+
+    // Enroll: same.
+    let mut r = Rig::unlocked("tui-save-fail-enroll");
+    crate::store::FAIL_AT.with(|f| f.set(Some("before-rename")));
+    r.press(ch('e'));
+    r.press(ch('r'));
+    r.press(key(KeyCode::Enter));
+    crate::store::FAIL_AT.with(|f| f.set(None));
+    let Mode::Message { lines, .. } = &r.app.mode else {
+        panic!("enrollment result expected");
+    };
+    assert!(lines[0].contains("NOTHING WAS ENROLLED"));
+    assert!(r.app.targets().is_empty());
+    r.press(key(KeyCode::Enter));
+    r.press(ch('v'));
+    assert!(stored_data(&r.store).targets.is_empty());
+}
+
 #[test]
 fn hostile_file_names_do_not_reach_the_screen_raw() {
     use std::os::unix::ffi::OsStrExt;

@@ -15,7 +15,7 @@ use crate::cli::Context;
 use crate::error::{Error, ErrorKind, Result};
 use crate::password::PasswordSource;
 use crate::store;
-use crate::verify::{EXIT_ERROR, EXIT_MATCH, EXIT_MISMATCH, Level};
+use crate::verify::EXIT_ERROR;
 use app::{App, Job, WorkerMsg};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -98,8 +98,8 @@ impl Spawner<'_> {
 }
 
 /// Run the interactive interface. Returns the process exit code: 0 if the
-/// last verification in the session was a trustworthy match, 1 for a
-/// mismatch, 3 otherwise.
+/// last verification in the session was a trustworthy match and was
+/// recorded, 1 for a mismatch, 3 otherwise.
 pub fn run(ctx: &Context) -> Result<i32> {
     if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
         return Err(Error::new(
@@ -182,13 +182,7 @@ pub fn run(ctx: &Context) -> Result<i32> {
     let _ = std::panic::take_hook();
     result?;
 
-    Ok(match app.headline.as_ref().map(|h| h.level) {
-        Some(Level::Good) => EXIT_MATCH,
-        Some(Level::Bad) if app.headline.as_ref().is_some_and(|h| h.title == "MISMATCH") => {
-            EXIT_MISMATCH
-        }
-        _ => EXIT_ERROR,
-    })
+    Ok(app.exit_code())
 }
 
 /// What the terminal's input side is doing.

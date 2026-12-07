@@ -416,8 +416,8 @@ When targets disagree, a mismatch takes precedence: the exit code is 1 if
 any target mismatched, even if others had errors.
 
 The interactive interface exits with 0 only if the last verification of
-the session was a `MATCH`, with 1 if it was a `MISMATCH`, and with 3
-otherwise (including when nothing was verified).
+the session was a `MATCH` and was recorded in the store, with 1 if it was
+a `MISMATCH`, and with 3 otherwise (including when nothing was verified).
 
 ## Limitations
 

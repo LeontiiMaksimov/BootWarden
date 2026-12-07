@@ -7,7 +7,7 @@
 
 use crate::device::BlockDevice;
 use crate::error::{Error, ErrorKind, Result};
-use crate::model::{Target, TargetKind};
+use crate::model::{StoreData, Target, TargetKind};
 use crate::ops::{AcceptCandidate, Candidate, Prepared};
 use crate::store::{self, KdfParams, Session};
 use crate::system::System;
@@ -149,6 +149,8 @@ pub struct App {
     /// renderer, which is the only place that knows the wrapped line count.
     pub scroll_limit: std::cell::Cell<usize>,
     quit_when_idle: bool,
+    /// True if the last verification could not be recorded in the store.
+    record_failed: bool,
     cancel: Arc<AtomicBool>,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     is_fake: bool,
@@ -193,6 +195,7 @@ impl App {
             running: None,
             quit: false,
             quit_when_idle: false,
+            record_failed: false,
             cancel,
             now: Arc::new(move || clock.now()),
             is_fake: sys.is_fake(),
@@ -229,16 +232,32 @@ impl App {
         self.targets().get(self.selected)
     }
 
-    fn save(&mut self) -> bool {
+    /// Save the store. If that fails, put back `before` (the data as it was
+    /// before the change being saved), so that a change the user was told
+    /// failed is neither shown nor written by a later save.
+    fn save_or_revert(&mut self, before: StoreData) -> bool {
         let Some(session) = self.session.as_mut() else {
             return false;
         };
         match session.save() {
             Ok(()) => true,
             Err(e) => {
+                session.data = before;
                 self.set_status(Level::Bad, format!("COULD NOT SAVE THE STORE: {e}"));
                 false
             }
+        }
+    }
+
+    /// Process exit code for the session: 0 only if the last verification
+    /// was a trustworthy match and was recorded, 1 for a mismatch, 3
+    /// otherwise.
+    pub fn exit_code(&self) -> i32 {
+        use crate::verify::{EXIT_ERROR, EXIT_MATCH, EXIT_MISMATCH};
+        match &self.headline {
+            Some(h) if h.level == Level::Good && !self.record_failed => EXIT_MATCH,
+            Some(h) if h.level == Level::Bad && h.title == "MISMATCH" => EXIT_MISMATCH,
+            _ => EXIT_ERROR,
         }
     }
 
@@ -594,6 +613,7 @@ impl App {
         };
         match kind {
             ConfirmKind::Remove { name } => {
+                let before = session.data.clone();
                 let id = session.data.find(&name).map(|t| t.id);
                 match session.data.remove(&name, now) {
                     Ok(()) => {
@@ -601,7 +621,7 @@ impl App {
                             self.reports.remove(&id);
                         }
                         self.headline = None;
-                        if self.save() {
+                        if self.save_or_revert(before) {
                             self.set_status(
                                 Level::Warn,
                                 format!("Removed '{name}'. It is no longer checked."),
@@ -614,6 +634,7 @@ impl App {
             }
             ConfirmKind::Accept { candidate } => {
                 let name = candidate.target.clone();
+                let before = session.data.clone();
                 let id = session.data.find(&name).map(|t| t.id);
                 match session
                     .data
@@ -624,7 +645,7 @@ impl App {
                             self.reports.remove(&id);
                         }
                         self.headline = None;
-                        if self.save() {
+                        if self.save_or_revert(before) {
                             self.set_status(
                                 Level::Warn,
                                 format!(
@@ -736,10 +757,14 @@ impl App {
                     );
                 } else if let Some(session) = self.session.as_mut() {
                     let now = (self.now)();
+                    let before = session.data.clone();
                     session
                         .data
                         .record_verification(&report.records(), report.overall, now);
+                    self.record_failed = false;
                     if let Err(e) = session.save() {
+                        session.data = before;
+                        self.record_failed = true;
                         status = (
                             Level::Bad,
                             format!(
@@ -851,6 +876,7 @@ impl App {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        let before = session.data.clone();
         let mut lines = Vec::new();
         let (mut ok, mut failed) = (0usize, 0usize);
         for (row, result) in results {
@@ -897,9 +923,15 @@ impl App {
             }
             lines.push(String::new());
         }
-        let saved = ok == 0 || self.save();
+        let saved = ok == 0 || self.save_or_revert(before);
         if !saved {
-            lines.insert(0, format!("THE STORE COULD NOT BE SAVED: {}", self.status));
+            lines.insert(
+                0,
+                format!(
+                    "THE STORE COULD NOT BE SAVED, SO NOTHING WAS ENROLLED: {}",
+                    self.status
+                ),
+            );
             lines.insert(1, String::new());
         } else {
             self.set_status(
