@@ -734,8 +734,17 @@ impl Locator {
                 // scripts find a filesystem (`search --fs-uuid`, `root=UUID=`).
                 // A second device carrying the recorded UUID could be loaded
                 // instead of the measured one, so it makes the target
-                // ambiguous even when the PARTUUID is unique.
-                if let Some(u) = &self.fs_uuid {
+                // ambiguous even when the PARTUUID is unique. The UUID the
+                // device carries now is checked too: after a reformat and
+                // `accept` the baseline holds the new UUID, not the one
+                // recorded at enrollment.
+                let mut uuids: Vec<&String> = self.fs_uuid.iter().collect();
+                if let Some(now) = &dev.uuid
+                    && !uuids.contains(&now)
+                {
+                    uuids.push(now);
+                }
+                for u in uuids {
                     let others: Vec<String> = devices
                         .iter()
                         .filter(|d| d.kname != dev.kname && d.uuid.as_ref() == Some(u))
@@ -1195,6 +1204,23 @@ PART_ENTRY_TYPE=0FC63DAF-8483-4772-8E79-3D69D8477DE4\nPART_ENTRY_NUMBER=2\nnot a
         assert_eq!(loc.resolve(&d).unwrap().kname, "sda");
         d[6].uuid = Some("whole-fs".into());
         assert_eq!(loc.resolve(&d).unwrap_err().kind(), ErrorKind::Ambiguous);
+    }
+
+    #[test]
+    fn duplicate_of_the_current_uuid_is_ambiguous_after_a_reformat() {
+        let d = devs();
+        let loc = Locator::for_device(&d, &d[2]).unwrap();
+        // /boot was reformatted (new filesystem UUID, same PARTUUID) and the
+        // new state accepted: the locator still holds the old UUID, the
+        // baseline the new one. A copy carrying the new UUID elsewhere is
+        // what `search --fs-uuid` would find, so it must not go unnoticed.
+        let mut now = d.clone();
+        now[2].uuid = Some("11111111-2222-4333-8444-555555555555".into());
+        assert_eq!(loc.resolve(&now).unwrap().kname, "sda2");
+        now[6].uuid = now[2].uuid.clone();
+        let e = loc.resolve(&now).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Ambiguous);
+        assert!(e.to_string().contains("11111111-2222"), "{e}");
     }
 
     #[test]

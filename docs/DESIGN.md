@@ -187,7 +187,9 @@ Resolution rules:
 - A whole disk is searched by WWN/serial; only if it had neither, by
   partition table UUID.
 - If a filesystem (or LUKS) UUID was recorded, no other device may carry
-  it, even when the PARTUUID is unique. Boot loaders and initramfs scripts
+  it, even when the PARTUUID is unique. The same holds for the UUID the
+  device carries now, which differs from the recorded one after a
+  reformat that was accepted. Boot loaders and initramfs scripts
   find filesystems by UUID (`search --fs-uuid`, `root=UUID=`), so a second
   copy could be loaded instead of the measured one. It is "ambiguous", an
   error.

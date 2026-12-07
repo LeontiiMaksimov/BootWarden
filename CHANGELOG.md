@@ -63,6 +63,12 @@ Fixes from a review that attacked the tool as an evil maid would:
   enrolled target is on (other than the live USB, recognised by its
   mounted filesystems) and reports `MATCH, BUT NOT TRUSTWORTHY`, exit
   code 3, until the disk is disconnected or enrolled.
+- **A copy of a reformatted filesystem was not noticed.** The check that
+  no second device carries a target's filesystem UUID used the UUID
+  recorded at enrollment. After `/boot` was reformatted and the new state
+  accepted, a second device carrying the new UUID, which `search
+  --fs-uuid` could pick, went unnoticed. The UUID the device carries now
+  is checked as well.
 
 ### Added
 
