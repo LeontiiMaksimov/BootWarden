@@ -48,16 +48,20 @@ pub fn is_tracked(file_name: &[u8]) -> bool {
     let Ok(name) = std::str::from_utf8(file_name) else {
         return false;
     };
-    // The GUID is the last 36 characters, preceded by a dash.
-    if name.len() < 38 || !name.is_char_boundary(name.len() - 37) {
+    // The GUID is the last 36 characters, preceded by a dash. Names come
+    // from firmware variables an attacker can set, so every split is checked.
+    let Some((var, guid)) = name
+        .len()
+        .checked_sub(37)
+        .filter(|&at| at > 0)
+        .and_then(|at| name.split_at_checked(at))
+    else {
         return false;
-    }
-    let (var, guid) = name.split_at(name.len() - 37);
-    let guid = guid[1..].to_ascii_lowercase();
-    if !name[name.len() - 37..].starts_with('-') {
+    };
+    let Some(guid) = guid.strip_prefix('-') else {
         return false;
-    }
-    match guid.as_str() {
+    };
+    match guid.to_ascii_lowercase().as_str() {
         GUID_GLOBAL => {
             GLOBAL_EXACT.contains(&var)
                 || GLOBAL_NUMBERED.iter().any(|prefix| {
@@ -200,6 +204,10 @@ mod tests {
         assert!(!is_tracked(b""));
         assert!(!is_tracked(b"\xff\xfe"));
         assert!(!is_tracked(format!("BootOrder_{GUID_GLOBAL}").as_bytes()));
+        assert!(!is_tracked(format!("-{GUID_GLOBAL}").as_bytes()));
+        // A multi-byte character where the dash belongs used to panic.
+        assert!(!is_tracked(format!("Ké{}", &GUID_GLOBAL[1..]).as_bytes()));
+        assert!(!is_tracked(format!("é{}", &GUID_GLOBAL[1..]).as_bytes()));
     }
 
     fn populate(dir: &Path) {
