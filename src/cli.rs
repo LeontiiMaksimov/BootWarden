@@ -1071,7 +1071,7 @@ fn cmd_accept(ctx: &Context, names: &[String], changed: bool, yes: bool) -> Resu
             continue;
         };
         print_baseline_line(t);
-        out!("Differences now ({}):", diff.summary());
+        out!("Differences now: {}", diff.summary());
         print_diff(&t.name, diff, Detail::Full);
         print_notes(&cand.warnings, &[]);
         out!();

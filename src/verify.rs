@@ -1073,6 +1073,7 @@ mod tests {
         };
         assert_eq!(*kind, ErrorKind::Mount);
         assert!(message.contains("read-write"));
+        assert!(message.contains("unmount it first (umount "), "{message}");
         // Nothing was mounted by us.
         assert_eq!(r.sys.open_mounts.load(Ordering::SeqCst), 0);
     }

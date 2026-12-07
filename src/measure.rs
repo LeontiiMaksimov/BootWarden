@@ -93,9 +93,10 @@ fn measure_files(ctx: &MeasureCtx<'_>, dev: &BlockDevice) -> Result<Measured> {
             format!(
                 "{} is mounted read-write at {}. It cannot be measured safely while something \
                  may be writing to it. Run BootWarden from the live USB, not from the system \
-                 installed on this disk",
+                 installed on this disk; on the live USB, unmount it first (umount {})",
                 dev.path.display(),
-                mount_point_list(&writable)
+                mount_point_list(&writable),
+                dev.path.display()
             ),
         ));
     }
