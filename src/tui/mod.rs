@@ -224,6 +224,11 @@ fn wait_for_input(wait: Duration) -> Input {
     }
 }
 
+/// How long to wait for input while a job runs (its messages are picked up
+/// at this rate) and while nothing happens.
+const BUSY_WAIT: Duration = Duration::from_millis(100);
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
 fn event_loop(
     ctx: &Context,
     app: &mut App,
@@ -232,16 +237,31 @@ fn event_loop(
     rx: &Receiver<WorkerMsg>,
     heartbeat: &AtomicU64,
 ) -> Result<()> {
+    // A window size change interrupts the wait below (any handled signal
+    // makes poll(2) return), and the size comparison then redraws.
+    let _ = signal_hook::flag::register(
+        signal_hook::consts::SIGWINCH,
+        Arc::new(AtomicBool::new(false)),
+    );
     let mut terminal_gone = false;
+    // Draw only after a key, a worker message or a size change.
+    let mut dirty = true;
+    let mut drawn_size = None;
     loop {
         if !terminal_gone {
-            terminal.draw(|f| ui::draw(f, app)).map_err(tui_err)?;
+            let size = terminal.size().map_err(tui_err)?;
+            if dirty || drawn_size != Some(size) {
+                terminal.draw(|f| ui::draw(f, app)).map_err(tui_err)?;
+                dirty = false;
+                drawn_size = Some(size);
+            }
         }
 
         // Check for a dead worker before draining, so that a result it sent
         // just before ending is still processed.
         let worker_ended = spawner.finished();
         while let Ok(msg) = rx.try_recv() {
+            dirty = true;
             if let Some(job) = app.on_msg(msg) {
                 spawner.spawn(job);
             }
@@ -258,6 +278,7 @@ fn event_loop(
         // SIGTERM, SIGHUP and SIGINT (when not in raw mode) set this flag.
         if terminal_gone || ctx.cancel.load(Ordering::Relaxed) {
             app.request_quit();
+            dirty = true;
             if app.quit {
                 return Ok(());
             }
@@ -269,10 +290,16 @@ fn event_loop(
             heartbeat.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        match wait_for_input(Duration::from_millis(100)) {
+        let wait = if app.running.is_some() {
+            BUSY_WAIT
+        } else {
+            IDLE_WAIT
+        };
+        match wait_for_input(wait) {
             Input::Idle => {}
             Input::Gone => terminal_gone = true,
             Input::Ready => {
+                dirty = true;
                 // One read from the terminal can carry several keys; take
                 // all of them, re-checking for a hangup before every call
                 // into the event reader.
