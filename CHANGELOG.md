@@ -45,6 +45,18 @@ old store was not authenticated, so its contents cannot be trusted.
 - **Terminal output is escaped.** File names and labels from the disk
   under test can no longer inject control sequences.
 
+### Adversarial review
+
+Fixes from a review that attacked the tool as an evil maid would:
+
+- **btrfs: the measured tree could differ from the one GRUB reads.**
+  Mounting without options shows the default subvolume, a pointer stored
+  on the disk. Pointing it at a clean snapshot made `verify` report
+  `MATCH` while the top-level tree, which GRUB reads, held modified files.
+  btrfs is now always mounted at its top level (`subvolid=5`), with every
+  subvolume below it measured. A btrfs target whose default subvolume is
+  not the top level shows as a mismatch once after upgrading.
+
 ### Added
 
 - File-level manifests: a mismatch lists added, removed and modified

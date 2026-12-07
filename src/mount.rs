@@ -39,7 +39,15 @@ pub fn mount_data_candidates(fstype: &str) -> Result<Vec<Option<&'static str>>> 
         "ext3" | "ext4" => vec![Some("noload")],
         "ext2" | "vfat" | "exfat" => vec![None],
         "xfs" => vec![Some("norecovery")],
-        "btrfs" => vec![Some("rescue=nologreplay"), Some("nologreplay")],
+        // Always the top-level tree (subvolume id 5), never the default
+        // subvolume: the default is a pointer stored on the disk, so an
+        // attacker could point it at a clean snapshot while a boot loader
+        // that reads the top level (GRUB does) loads modified files. Every
+        // other subvolume is reachable from the top level and is walked.
+        "btrfs" => vec![
+            Some("rescue=nologreplay,subvolid=5"),
+            Some("nologreplay,subvolid=5"),
+        ],
         other => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -406,11 +414,14 @@ mod tests {
             mount_data_candidates("xfs").unwrap(),
             vec![Some("norecovery")]
         );
+        // btrfs: no log replay, and always the top-level tree rather than
+        // the default subvolume the disk names.
         assert!(
             mount_data_candidates("btrfs")
                 .unwrap()
                 .iter()
-                .all(|d| d.is_some_and(|s| s.contains("nologreplay")))
+                .all(|d| d.is_some_and(|s| s.contains("nologreplay")
+                    && s.split(',').any(|o| o == "subvolid=5")))
         );
     }
 
@@ -531,6 +542,74 @@ mod tests {
             // Wrong filesystem type fails and cleans up.
             assert!(LinuxSystem.mount_readonly(&dev, "xfs").is_err());
         });
+        let _ = Command::new("losetup").arg("-d").arg(&loopdev).status();
+        result.unwrap();
+    }
+
+    /// A btrfs filesystem whose default subvolume is not the top level is
+    /// still measured from the top level, so that what a boot loader reading
+    /// the top level sees is what is measured.
+    /// Needs root, btrfs-progs and a free loop device.
+    #[test]
+    #[ignore = "needs root, btrfs-progs and loop devices"]
+    fn btrfs_is_measured_from_the_top_level_not_the_default_subvolume() {
+        use crate::system::{LinuxSystem, System};
+        use crate::testutil::TempDir;
+        use std::process::Command;
+        let have = |p: &str| {
+            Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !nix::unistd::geteuid().is_root() || !have("mkfs.btrfs") || !have("btrfs") {
+            eprintln!("skipping: needs root, mkfs.btrfs and btrfs");
+            return;
+        }
+        let t = TempDir::new("btrfs");
+        let img = t.path().join("fs.img");
+        fs::File::create(&img).unwrap().set_len(160 << 20).unwrap();
+        let ok = |c: &mut Command| c.status().unwrap().success();
+        assert!(ok(Command::new("mkfs.btrfs").arg("-q").arg(&img)));
+        let out = Command::new("losetup")
+            .args(["-f", "--show"])
+            .arg(&img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup failed");
+        let loopdev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let mnt = t.path().join("mnt");
+        fs::create_dir(&mnt).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            // Prepare: a file at the top level, and a subvolume that is made
+            // the default. A plain mount would show only the subvolume.
+            assert!(ok(Command::new("mount").arg(&loopdev).arg(&mnt)));
+            fs::write(mnt.join("top-level-file"), b"x").unwrap();
+            let sub = mnt.join("sub");
+            assert!(ok(Command::new("btrfs")
+                .args(["-q", "subvolume", "create"])
+                .arg(&sub)));
+            fs::write(sub.join("inside"), b"y").unwrap();
+            assert!(ok(Command::new("btrfs")
+                .args(["subvolume", "set-default"])
+                .arg(&sub)));
+            assert!(ok(Command::new("umount").arg(&mnt)));
+
+            let listing = crate::system::Listing::take(&LinuxSystem).unwrap();
+            let dev = listing
+                .devices
+                .iter()
+                .find(|d| d.path == Path::new(&loopdev))
+                .unwrap()
+                .clone();
+            assert_eq!(dev.fstype.as_deref(), Some("btrfs"));
+            let tree = LinuxSystem.mount_readonly(&dev, "btrfs").unwrap();
+            let root = tree.root().to_path_buf();
+            assert!(root.join("top-level-file").is_file(), "not the top level");
+            assert!(root.join("sub/inside").is_file(), "subvolume not reachable");
+            tree.close().unwrap();
+        });
+        let _ = Command::new("umount").arg(&mnt).status();
         let _ = Command::new("losetup").arg("-d").arg(&loopdev).status();
         result.unwrap();
     }

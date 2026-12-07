@@ -242,12 +242,19 @@ procedure:
    |--------------|-------------|
    | ext3, ext4   | `noload` |
    | xfs          | `norecovery` |
-   | btrfs        | `rescue=nologreplay`, then `nologreplay` for old kernels |
+   | btrfs        | `rescue=nologreplay,subvolid=5`, then `nologreplay,subvolid=5` for old kernels |
    | ext2, vfat, exfat | none (no journal) |
 
    Other filesystem types are refused in file mode. The type is the one
    detected on the device and is passed explicitly, so the kernel does
    not try others. There is no retry with weaker options.
+
+   btrfs is always mounted at its top-level tree (`subvolid=5`), never at
+   the default subvolume: the default is a pointer on the disk, and an
+   attacker who points it at a clean snapshot would otherwise have the
+   snapshot measured while GRUB, which reads the top level, loads the
+   modified files. Every subvolume is reachable from the top level and is
+   walked.
 6. Verify before reading anything: the thread's mount table
    (`/proc/thread-self/mountinfo`) must contain exactly one mount at the
    mount point, with the expected type and source, mounted `ro` with
