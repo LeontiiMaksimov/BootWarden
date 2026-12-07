@@ -450,6 +450,9 @@ its own.
 
 An exclusive advisory lock on `<store>.lock` is held while a store is
 open, so two BootWarden processes cannot overwrite each other's changes.
+The lock file is opened without following symbolic links and without
+blocking; anything other than a regular file there is refused as a sign
+that someone changed the files next to the store.
 
 ### 6.4 Missing, unreadable, legacy
 

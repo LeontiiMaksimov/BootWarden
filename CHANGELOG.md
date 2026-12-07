@@ -93,6 +93,10 @@ Fixes from a review that attacked the tool as an evil maid would:
   number of entries say to treat it as tampering. An attacker who cannot
   get past the check can still make it fail, and a fresh baseline would
   accept the tampering.
+- The lock file next to the store is no longer followed if it is a
+  symbolic link, and a FIFO there no longer hangs the program. Someone
+  with brief access to the stick could otherwise make the root process
+  create an empty file anywhere, or block forever.
 - Helper programs (`lsblk`, `blkid`, `blockdev`) are looked up only in
   the absolute directories of `PATH`; an entry such as `.` no longer makes
   the root process run a program from the current directory.

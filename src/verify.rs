@@ -1008,7 +1008,9 @@ mod tests {
         assert_eq!(h.title, "NOT VERIFIED");
         // The tempting way out of an error is a new baseline; say not to.
         assert!(
-            h.advice.iter().any(|a| a.contains("Do not remove and re-enroll")),
+            h.advice
+                .iter()
+                .any(|a| a.contains("Do not remove and re-enroll")),
             "{:?}",
             h.advice
         );

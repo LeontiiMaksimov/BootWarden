@@ -535,14 +535,38 @@ struct StoreLock {
 
 fn acquire_lock(path: &Path) -> Result<Option<StoreLock>> {
     let lp = lock_path(path);
+    // Never follow a symbolic link (one planted next to the store would make
+    // this root process create or open a file of the planter's choosing)
+    // and never block on a FIFO planted there.
+    let planted = || {
+        Error::new(
+            ErrorKind::StoreFormat,
+            format!(
+                "the lock file {} is not a regular file. BootWarden did not create it that way: \
+                 someone changed the files next to the store. Treat the stick as tampered with",
+                lp.display()
+            ),
+        )
+    };
     let file = match OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(&lp)
     {
-        Ok(f) => f,
+        Ok(f) if f.metadata().is_ok_and(|m| m.is_file()) => f,
+        Ok(_) => return Err(planted()),
+        // ELOOP: a symbolic link; ENXIO: a FIFO without a reader.
+        Err(e)
+            if matches!(
+                e.raw_os_error().map(nix::errno::Errno::from_raw),
+                Some(nix::errno::Errno::ELOOP | nix::errno::Errno::ENXIO)
+            ) =>
+        {
+            return Err(planted());
+        }
         // A read-only medium cannot hold a lock file. Saving will fail there
         // too, so two writers cannot race.
         Err(e)
@@ -792,6 +816,33 @@ mod tests {
             .collect();
         names_after.sort();
         assert_eq!(names_before, names_after);
+        assert!(Session::open(&p, "pw").is_ok());
+    }
+
+    #[test]
+    fn planted_lock_file_is_refused_and_never_followed() {
+        let t = TempDir::new("store-lock");
+        let p = t.path().join("s.store");
+        drop(populated(&p));
+        let lock = lock_path(&p);
+        let _ = fs::remove_file(&lock);
+        // A symbolic link: following it would create the target as root.
+        let target = t.path().join("created-by-root");
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        let e = Session::open(&p, "pw").err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::StoreFormat);
+        assert!(e.to_string().contains("tampered"), "{e}");
+        assert!(!target.exists(), "the symbolic link was followed");
+        // A FIFO: opening it for writing would block forever.
+        fs::remove_file(&lock).unwrap();
+        nix::unistd::mkfifo(&lock, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let e = Session::open(&p, "pw").err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::StoreFormat);
+        // A directory.
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        assert!(Session::open(&p, "pw").is_err());
+        fs::remove_dir(&lock).unwrap();
         assert!(Session::open(&p, "pw").is_ok());
     }
 
